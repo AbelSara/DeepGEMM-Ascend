@@ -178,10 +178,13 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
-#### M2 projected MegaMoE SiTUGLU parameters
+#### M2 projected MegaMoE activations
 
-Create the projected buffer with `m2_projected=True` and `activation="situglu"`.
-Pass `situglu_betas=(gate_beta, up_beta)` to set the two positive, finite FP32 bounds
+Create the projected buffer with `m2_projected=True`. It defaults to SiTUGLU.
+Select `activation="swiglu"` on the buffer or on an individual `m2_mega_moe` call
+to compute `silu(gate) * up` for the routed and shared experts. Both activations
+use the same packed weights and workspace. For SiTUGLU,
+pass `situglu_betas=(gate_beta, up_beta)` to set the two positive, finite FP32 bounds
 for both routed and shared experts. The default is `(10.0, 10.0)`.
 Each branch uses `beta * tanh(x / beta)`. The gate branch also multiplies
 by `sigmoid(gate)` before the two branches are multiplied together.
@@ -194,7 +197,7 @@ y = deep_gemm.m2_mega_moe(
 )
 ```
 
-Use the same pair on all EP ranks. Recapture the NPU graph when changing the pair.
+Use the same activation and beta pair on all EP ranks. Recapture the NPU graph after changing either setting.
 Projected M2 decode computes SiTUGLU directly for all supported beta pairs.
 The split high-throughput epilogue uses a lookup table when both values are 10.
 Custom pairs use direct computation with a correction for FP32 division rounding.

@@ -149,11 +149,13 @@ output = dg.m2_mega_moe(
     sym_buffer=sym_buffer,
     low_latency=use_low_latency,
     fused_input_prepare=True,
+    activation="situglu",
     situglu_betas=(10.0, 10.0),
 )
 ```
 
 - `low_latency` 控制专家计算和通信模板。`fused_input_prepare=True` 独立控制入口降维和量化融合，两种模板都能使用。启用时不要同时传 `shared_input_stream`。
+- `activation` 可选 `"situglu"` 和 `"swiglu"`。投影版缓冲区默认使用 SiTUGLU，单次调用可以覆盖缓冲区的设置。SwiGLU 计算 `silu(gate) * up`，调用时省略 `situglu_betas`。切换激活可复用现有权重和缓冲区，各 rank 须一致，图模式需重新捕获。
 - `situglu_betas=(gate_beta, up_beta)` 对路由和共享专家同时生效。两个值都要是有限正数，各 rank 传相同值。M2 低延迟模板对所有支持的 beta 直接计算 SiTUGLU。满足分工条件的高吞吐模板在两个值都为 10 时使用查表优化。
 - M2 EP8 低延迟模板在本卡超过 64 行时，元数据就绪后，路由专家 Linear1 每四批中的前三批由 AIV0 完成激活、路由加权和量化，第四批由 AIV1 处理。AIV1 同时负责分发、共享专家后处理及结果回传。此分工在核内完成，无需额外参数或模型侧双流。
 - 显式传 `low_latency=True` 且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～1023 行的输入降维使用 `128 × 256 × 256` 分块，按 12 KiB 分组搬运并量化。

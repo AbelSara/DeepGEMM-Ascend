@@ -37,9 +37,13 @@ def mx_linear(activation, weight):
                                       output_dtype=torch.bfloat16, group_sizes=[1, 1, 32])
 
 
-def expert(x, layers, prob=None):
+def expert(x, layers, activation, betas, prob=None):
     gate, up = mx_linear(quantize(x), layers[0]).float().chunk(2, dim=1)
-    act = (10 * (gate / 10).tanh()) * gate.sigmoid() * (10 * (up / 10).tanh())
+    if activation == 'swiglu':
+        act = torch.nn.functional.silu(gate) * up
+    else:
+        gate_beta, up_beta = betas
+        act = (gate_beta * (gate / gate_beta).tanh()) * gate.sigmoid() * (up_beta * (up / up_beta).tanh())
     if prob is not None:
         act = act * prob  # Routed probability precedes the second MX quantization.
     return mx_linear(quantize_activation(act), layers[1])
@@ -52,7 +56,11 @@ def ordered_sum(parts):
     return acc
 
 
-def references(rank, raw, shared, down, up, x, ids, gates, compare_orders):
+def references(rank, raw, shared, down, up, x, ids, gates, activation, betas, compare_orders):
+    if activation == 'situglu':
+        # A Python float divisor can lower to multiplication by a rounded reciprocal.
+        # Broadcast FP32 tensor divisors to preserve the reference division before MX rounding.
+        betas = torch.tensor(betas, dtype=torch.float32, device=x.device).split(1)
     tokens = gather(x @ down)
     all_ids = gather(ids).cpu()
     prob = gather(gates[:, :TOPK].contiguous())
@@ -64,12 +72,12 @@ def references(rank, raw, shared, down, up, x, ids, gates, compare_orders):
             continue
         rows, slots = rows.npu(), slots.npu()
         layers = [(w[e], sf[e]) for w, sf in raw]
-        contrib[rows, slots] = expert(tokens[rows], layers, prob[rows, slots, None]).float()
+        contrib[rows, slots] = expert(tokens[rows], layers, activation, betas, prob[rows, slots, None]).float()
 
     # Each (token, slot) has exactly one owner. Keep all slots separate across ranks.
     dist.all_reduce(contrib)
     parts = contrib.chunk(dist.get_world_size())[rank]
-    shared_term = expert(x, shared).float() * gates[:, TOPK:].float()
+    shared_term = expert(x, shared, activation, betas).float() * gates[:, TOPK:].float()
 
     def finish(acc):
         projected = acc.bfloat16().npu() @ up.T
@@ -111,8 +119,8 @@ def run(args, rank, buf):
 
     down, up = matrix(3072, HIDDEN, 0.02), matrix(3072, HIDDEN, 0.02)
     shared = (quantize(matrix(6144, 3072, 0.09)), quantize(matrix(3072, 3072, 0.02)))
-    rw = dg.transform_weights_for_mega_moe(*raw, mma_type=W8A8, activation='situglu')
-    sw = dg.transform_weights_for_mega_moe(*shared, mma_type=W8A8, activation='situglu')
+    rw = dg.transform_weights_for_mega_moe(*raw, mma_type=W8A8, activation=buf.activation)
+    sw = dg.transform_weights_for_mega_moe(*shared, mma_type=W8A8, activation=buf.activation)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     failures = {}
     with (args.output_dir / f'rank-{rank}.jsonl').open('w', buffering=1) as log:
@@ -126,24 +134,27 @@ def run(args, rank, buf):
                 counts = ids.cpu().flatten().bincount(minlength=EXPERTS).int().npu()
                 dist.all_reduce(counts)
                 local = counts.chunk(dist.get_world_size())[rank]
-                outputs = {}
-                for low in ((True, False) if index % 2 == 0 else (False, True)):
-                    stats = torch.zeros_like(local)
-                    y = dg.m2_mega_moe(x, ids, gates, down, up, *rw, *sw, buf, low_latency=low,
-                                       fused_input_prepare=True, cumulative_local_expert_recv_stats=stats,
-                                       situglu_betas=(10., 10.))
+                for override in args.activations:
+                    activation = buf.activation if override is None else override
+                    betas = tuple(args.situglu_betas) if activation == 'situglu' else None
+                    outputs = {}
+                    for low in ((True, False) if index % 2 == 0 else (False, True)):
+                        stats = torch.zeros_like(local)
+                        y = dg.m2_mega_moe(x, ids, gates, down, up, *rw, *sw, buf, low_latency=low,
+                                           fused_input_prepare=True, cumulative_local_expert_recv_stats=stats,
+                                           activation=override, situglu_betas=betas)
+                        align()
+                        torch.testing.assert_close(stats.cpu(), local.cpu(), atol=0, rtol=0)
+                        assert y.shape == (m, 3072) and y.dtype == torch.bfloat16 and y.isfinite().all()
+                        outputs[low] = y.clone()
+                    # Check equality before using one copy for both templates' error metrics.
+                    torch.testing.assert_close(outputs[True], outputs[False], atol=0, rtol=0)
+                    results = {}
+                    for name, ref in references(rank, raw, shared, down, up, x, ids, gates, activation, betas, args.compare_orders):
+                        results[name] = measure(outputs[True], ref)
+                        failures[name] = failures.get(name, 0) + int(not results[name]['ok'])
+                    print(json.dumps(dict(m=m, seed=seed, rank=rank, activation=activation, betas=betas, results=results)), file=log)
                     align()
-                    torch.testing.assert_close(stats.cpu(), local.cpu(), atol=0, rtol=0)
-                    assert y.shape == (m, 3072) and y.dtype == torch.bfloat16 and y.isfinite().all()
-                    outputs[low] = y.clone()
-                # Check equality before using one copy for both templates' error metrics.
-                torch.testing.assert_close(outputs[True], outputs[False], atol=0, rtol=0)
-                results = {}
-                for name, ref in references(rank, raw, shared, down, up, x, ids, gates, args.compare_orders):
-                    results[name] = measure(outputs[True], ref)
-                    failures[name] = failures.get(name, 0) + int(not results[name]['ok'])
-                print(json.dumps(dict(m=m, seed=seed, rank=rank, results=results)), file=log)
-                align()
             if rank == 0:
                 print(f'Checked {len(args.sizes)} sizes for seed {seed}', flush=True)
     totals = torch.tensor(list(failures.values()), device='npu', dtype=torch.int32)
@@ -159,6 +170,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sizes', nargs='+', type=int, default=SIZES)
     parser.add_argument('--seeds', nargs='+', type=int, default=SEEDS)
+    parser.add_argument('--activations', nargs='+', choices=('situglu', 'swiglu'), default=[None],
+                        help='per-call activation overrides tested on the same buffer')
+    parser.add_argument('--buffer-activation', choices=('situglu', 'swiglu'))
+    parser.add_argument('--situglu-betas', type=float, nargs=2, default=(10.0, 10.0))
     parser.add_argument('--output-dir', type=Path, default=Path('m2-precision'))
     parser.add_argument('--compare-orders', action='store_true', help='Also log three diagnostic reductions')
     args = parser.parse_args()
@@ -170,7 +185,7 @@ def main():
         if dist.get_world_size() != 8:
             parser.error('this regression requires EP8')
         buf = dg.SymmBuffer(dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE,
-                            num_shared_experts=1, mma_type=W8A8, activation='situglu', m2_projected=True)
+                            num_shared_experts=1, mma_type=W8A8, activation=args.buffer_activation, m2_projected=True)
         try:
             run(args, dist.get_rank(), buf)
         finally:

@@ -31,7 +31,8 @@ class SymmBuffer:
     Use the same mma_type in transform_weights_for_mega_moe.
 
     fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
-    For the M2 projected layer use activation='situglu', one shared expert and m2_projected=True.
+    The M2 projected layer uses one shared expert and defaults to SiTUGLU.
+    Other buffer configurations default to SwiGLU.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
@@ -51,10 +52,13 @@ class SymmBuffer:
                  hidden: int, intermediate_hidden: int,
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
-                 activation: str = 'swiglu',
+                 activation: str | None = None,
                  base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False, m2_projected: bool = False):
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
-        assert activation in ('swiglu', 'situglu'), f'Unsupported activation: {activation}'
+        if activation is None:
+            activation = 'situglu' if m2_projected else 'swiglu'
+        if activation not in ('situglu', 'swiglu'):
+            raise ValueError(f'Unsupported activation: {activation}')
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -64,8 +68,6 @@ class SymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.shared_w8a8 = shared_w8a8
-        if m2_projected and activation != 'situglu':
-            raise ValueError("the projected M2 layer requires SiTUGLU")
         self.m2_projected = m2_projected
         self.activation = activation
 
@@ -259,8 +261,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 down_projection: torch.Tensor, up_projection: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
                 l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer: SymmBuffer,
                 *, low_latency: bool | None = None, shared_input_stream: torch.npu.Stream | None = None,
-                fused_input_prepare: bool = False,
-                situglu_betas: tuple[float, float] = (10.0, 10.0),
+                fused_input_prepare: bool = False, activation: str | None = None,
+                situglu_betas: tuple[float, float] | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
     """Project BF16 tokens, run routed and shared W8A8 experts together, and return BF16 [M,3072].
 
@@ -282,8 +284,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     calling. gates[:, :12] contain routed probabilities and gates[:, 12] weights
     the local shared output after its second GEMM.
 
-    situglu_betas sets the positive, finite (gate_beta, up_beta) bounds for
-    both routed and shared experts. Use the same values on every EP rank.
+    activation selects 'situglu' or 'swiglu' for all routed and shared experts.
+    Omit it to use the buffer's activation. Both modes reuse the same packed weights.
+    For SiTUGLU, situglu_betas sets the positive, finite (gate_beta, up_beta)
+    bounds and defaults to (10, 10). Use the same activation and parameters on every EP rank.
 
     To overlap shared input quantization with routed input preparation, pass a
     dedicated NPU stream on x.device created before graph capture. The current
@@ -293,7 +297,14 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     """
     if not sym_buffer.m2_projected or sym_buffer.handle is None:
         raise ValueError("expected a live projected M2 symmetric buffer")
-    if len(situglu_betas) != 2 or not all(math.isfinite(b) and b > 0 for b in situglu_betas):
+    activation = sym_buffer.activation if activation is None else activation
+    if activation not in ('situglu', 'swiglu'):
+        raise ValueError(f'Unsupported activation: {activation}')
+    if situglu_betas is None:
+        situglu_betas = (10.0, 10.0)
+    elif activation != 'situglu':
+        raise ValueError("situglu_betas applies only to activation='situglu'")
+    elif len(situglu_betas) != 2 or not all(math.isfinite(b) and b > 0 for b in situglu_betas):
         raise ValueError("situglu_betas must contain two finite positive values (gate, up)")
     if x.ndim != 2 or x.size(1) != 3072 or x.dtype != torch.bfloat16:
         raise ValueError("expected BF16 x [M,3072]")
@@ -350,7 +361,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
             caller_stream.wait_stream(shared_input_stream)
     shared = fp8_fp4_mega_moe(routed, l1_weights, l2_weights, sym_buffer,
                               shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
-                              low_latency=low_latency, situglu_betas=situglu_betas)
+                              activation=activation, low_latency=low_latency, situglu_betas=situglu_betas)
     if m == 0:
         # Empty ranks still participate in dispatch and combine above.
         return torch.empty_like(x, memory_format=torch.contiguous_format)
