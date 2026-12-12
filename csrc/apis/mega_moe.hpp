@@ -331,6 +331,9 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
 
     const auto result = torch::empty_like(shared);
     if (prefill or rows > 128) {
+        // The 3072-column up projection uses eight N tiles at the upper decode sizes.
+        const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
+                          rows >= 768 ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
         const auto code = std::format(R"(
 #include <deep_gemm/m2_prefill_output.hpp>
 namespace deep_gemm {{
@@ -342,7 +345,7 @@ static void __instantiate() {{
         mega_moe::{}, 16>);
 }}
 }}
-)", prefill ? "256, 256, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128", gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16");
+)", tile, gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16");
         if (runtime->get_dry_run()) {
             jit->compile_without_load("m2_prefill_output", code);
             return result;
@@ -423,6 +426,10 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
     }
     const bool prefill = rows >= 4096;
     const bool medium = decode and rows >= 384 and rows < 1024;
+    // For 897-1023 rows, four N tiles give each of the 32 Cube cores one down-projection tile.
+    const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
+                      medium and rows >= 768 ? "128, 384, 256, 128, 128, 128" :
+                      medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128";
     const auto code = std::format(R"(
 #include <deep_gemm/{}>
 {}namespace deep_gemm {{
@@ -436,7 +443,7 @@ static void __instantiate() {{
 }}
 )", (prefill or medium) ? "m2_prepare_prefill.hpp" : "m2_prepare.hpp",
         route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
-        prefill ? "256, 256, 256, 128, 128, 128" : (medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128"),
+        tile,
         cores, route_task, prefill ? "PreparePrefillInputs" :
                            (medium ? "PrepareGroupedInputs<12288>" : (rows >= 32 ? "PrepareInputs<true>" : "PrepareInputs<false>")));
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.

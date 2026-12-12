@@ -268,9 +268,22 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 if (slot.tok == ~0u and state.token_idx < num_tokens) {
                     wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                     uint32_t valid = uint32_t{kHasSharedExperts} << kConfig.num_topk;
-                    for (uint32_t i = 0; i < kConfig.num_topk; ++ i)
-                        if ((slot.meta[i] = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk + i))) != ~uint32_t{0})
-                            valid |= 1u << i;
+                    // Twelve 32-bit destinations per token keep every pair aligned to 8 bytes.
+                    if (kConfig.m2_projected and kConfig.num_ranks == 8 and kConfig.num_topk == 12 and
+                        num_tokens >= 768 and num_tokens < 1024) {
+                        for (uint32_t i = 0; i < 12; i += 2) {
+                            const uint64_t pair = asc_load_dev(kWorkspace.token_dst_metadata.template get_ptr<uint64_t>(
+                                buffer, state.token_idx * kConfig.num_topk + i));
+                            slot.meta[i] = static_cast<uint32_t>(pair);
+                            slot.meta[i + 1] = static_cast<uint32_t>(pair >> 32);
+                            valid |= (static_cast<uint32_t>(slot.meta[i] != ~0u) << i) |
+                                     (static_cast<uint32_t>(slot.meta[i + 1] != ~0u) << (i + 1));
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < kConfig.num_topk; ++ i)
+                            if ((slot.meta[i] = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk + i))) != ~uint32_t{0})
+                                valid |= 1u << i;
+                    }
                     slot.tok = state.token_idx, slot.valid = valid, slot.pending = valid;
                     state.token_idx += kNumAIVs;
                 }
