@@ -120,7 +120,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                         lookahead = 4 * num_local_n_blocks[0];
                 }
                 is_linear1 = l1_base < required_linear1_task_end + lookahead;
-                if constexpr (kM2DecodeEP8 and kBalanceDecodeRows) {
+                if constexpr (kBalanceDecodeRows and (kM2DecodeEP8 or kConfig.regular_w4_ep8())) {
                     // With one token, issue the last Linear1 wave before switching back to Linear2.
                     if (num_shared_tokens == 1 and l1_base + kNumAICoresPerDomain >= num_l1_tasks)
                         is_linear1 = true;

@@ -44,9 +44,11 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool fp4_routed_fp8_shared = config.shared_w8a8 and config.linear2_fp4;
     const uint64_t routed_assignments = uint64_t{args.num_tokens} * config.num_topk;
     const uint64_t rows_per_local_expert_wave = uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M;
-    // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
+    // Direct loads leave AIV0 available for the regular EP8 native FP4 epilogue.
+    // Keep the original half-tile threshold for other geometries.
+    const bool regular_w4 = config.regular_w4_ep8();
     const bool direct_routed_fp4 = config.linear2_fp4 and config.num_shared_experts > 0 and
-        routed_assignments <= rows_per_local_expert_wave / 2;
+        (regular_w4 or routed_assignments <= rows_per_local_expert_wave / 2);
     // Four 32 KiB source stages improve routed-only FP4 latency for light expert loads.
     const uint64_t max_rows_for_short_k = config.linear2_fp4 ? 96 : 80;
     const bool short_routed_k = is_low_latency and config.num_shared_experts == 0 and
@@ -55,11 +57,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
     // Row ownership and the dispatch-ready count are local to each rank.
-    const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= 64;
+    const bool balance_decode_rows = (config.m2_projected or regular_w4) and is_low_latency and args.num_tokens <= 64;
     // Keep rows for a destination contiguous on the rank that computes the expert.
-    const bool peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
-        config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1 and
-        args.num_tokens > 64 and args.num_tokens <= 128;
+    const bool projected_ep8 = config.m2_projected and config.num_ranks == 8 and
+        config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1;
+    const bool peer_return = is_low_latency and args.num_tokens > 64 and
+        ((projected_ep8 and args.num_tokens <= 128) or (regular_w4 and args.num_tokens <= 1024));
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 

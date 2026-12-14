@@ -178,7 +178,8 @@ template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = fals
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp, float gate_beta, float up_beta, __ubuf__ float* table) {
-    static_assert(not kLookup or (kSiTUGLU and not kNativeFP4));
+    // Lookup produces FP32 activation factors before the independent FP4/FP8 rounding step.
+    static_assert(not kLookup or kSiTUGLU);
     static_assert(not kCustomBetas or (kSiTUGLU and not kLookup));
     // The division correction needs extra registers. Keep two rows on the default path.
     constexpr uint32_t kNumRowsPerIteration = kCustomBetas ? 1 : 2;
