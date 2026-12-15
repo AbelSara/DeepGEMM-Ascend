@@ -120,8 +120,9 @@ class SymmBuffer:
 
         W4A4 uses scale algorithm 0 and a separate FP8 shared input. W4A8
         reuses one FP8 input (algorithm 1). Pass exactly the routed columns.
-        With EP8, 512 experts, H=I=1536 and Top-12, contiguous BF16, int64
-        and FP32 tensors can use one kernel for up to 1024 tokens per rank.
+        EP8 can fuse contiguous BF16, int64 and FP32 inputs for up to
+        1024 rows at H=I=1536, Top-12, or 4 rows for W4A4 at H=5120,
+        I=2304, Top-6. Other inputs use the same quantization via CANN.
         """
         if (self.handle is None or self.m2_projected or self.mma_type == 'fp8xfp8+fp8xfp8' or
                 self.num_shared_experts != 1 or (self.linear1_fp4 and not (self.linear2_fp4 and self.shared_w8a8))):
@@ -136,8 +137,11 @@ class SymmBuffer:
             raise ValueError("expected integer indices and FP32 or BF16 probabilities [M, topk] on the input device")
         if not m:
             return
-        if (m <= 1024 and self.group.size() == 8 and self.num_experts == 512 and self.num_topk == 12 and
-                self.hidden == self.intermediate_hidden == 1536 and
+        regular = (m <= 1024 and self.num_experts == 512 and self.num_topk == 12 and
+                   self.hidden == self.intermediate_hidden == 1536)
+        deepseek = (m <= 4 and self.linear1_fp4 and self.num_experts == 384 and self.num_topk == 6 and
+                    self.hidden == 5120 and self.intermediate_hidden == 2304)
+        if ((regular or deepseek) and self.group.size() == 8 and
                 x.is_contiguous() and topk_idx.is_contiguous() and topk_weights.is_contiguous() and
                 topk_idx.dtype == torch.int64 and topk_weights.dtype == torch.float32):
             if _C._prepare_w4_inputs(x, topk_idx, topk_weights, self.topk_idx[:m], self.topk_weights[:m],

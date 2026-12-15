@@ -476,16 +476,19 @@ static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& i
         DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
                        t.dim() == 2 and t.size(0) == rows and t.size(1) == cols);
     };
-    check(x, at::kBFloat16, 1536);
-    check(ids, at::kLong, 12);
-    check(weights, at::kFloat, 12);
-    check(dst_ids, at::kLong, 12);
-    check(dst_weights, at::kFloat, 12);
     const bool dual = routed.scalar_type() == at::kChar;
-    check(routed, dual ? at::kChar : at::kFloat8_e4m3fn, dual ? 768 : 1536);
-    check(routed_sf, at::kShort, 24);
-    check(shared, at::kFloat8_e4m3fn, 1536);
-    check(shared_sf, at::kShort, 24);
+    const auto hidden = x.size(1);
+    DJ_HOST_ASSERT(hidden == 1536 or (dual and hidden == 5120 and rows <= 4));
+    const int64_t topk = hidden == 5120 ? 6 : 12;
+    check(x, at::kBFloat16, hidden);
+    check(ids, at::kLong, topk);
+    check(weights, at::kFloat, topk);
+    check(dst_ids, at::kLong, topk);
+    check(dst_weights, at::kFloat, topk);
+    check(routed, dual ? at::kChar : at::kFloat8_e4m3fn, dual ? hidden / 2 : hidden);
+    check(routed_sf, at::kShort, hidden / 64);
+    check(shared, at::kFloat8_e4m3fn, hidden);
+    check(shared_sf, at::kShort, hidden / 64);
     // Up to eight lanes copy routes. Leave at least one lane for each MX format.
     const auto cores = 2 * static_cast<uint32_t>(runtime->get_num_sms());
     // Raw DMA expects plain input storage. The outputs are views of SymmBuffer.
@@ -495,9 +498,9 @@ static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& i
     const auto code = std::format(R"(
 #include <deep_gemm/regular_prepare.hpp>
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::regular_prepare<{}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::regular_prepare<{}, {}, {}>);
 }}
-)", dual);
+)", dual, hidden, topk);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("regular_prepare", code);
         return true;
