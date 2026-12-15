@@ -62,6 +62,33 @@ def reference(rank, raw, shared, x, ids, prob, fp4, activation, betas):
     return (routed + expert(x, shared, activation, betas).float()).bfloat16()
 
 
+def check_prepare(buf, rank, fp4):
+    # Validate both the fused path and the CANN fallback, including partial
+    # route tiles, ignored routes and narrow views into a wider input.
+    for m in (1, 5, 17, 31, 128, 129, 1023, 1024, 1025):
+        x, ids, prob = inputs(rank, m, 542, masked=True)
+        if m == 31:
+            x = torch.cat((x, x), dim=1)[:, :HIDDEN]
+            ids = ids.int()
+            prob = prob.bfloat16()
+        buf.prepare_w4_inputs(x, ids, prob)
+        assert torch.equal(buf.topk_idx[:m], ids.long())
+        assert torch.equal(buf.topk_weights[:m], prob.float())
+        data, sf = quantize(x.contiguous(), fp4)
+        assert torch.equal(buf.x[:m].view(torch.uint8), data.view(torch.uint8))
+        assert torch.equal(buf.x_sf[:m], sf)
+        if fp4:
+            shared, shared_sf = quantize(x.contiguous())
+            assert torch.equal(buf.shared_l1_acts[:m].view(torch.uint8), shared.view(torch.uint8))
+            assert torch.equal(buf.shared_l1_acts_sf[:m], shared_sf)
+    try:
+        buf.prepare_w4_inputs(x, ids, prob[:, :-1])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('expected exactly Top-12 route probabilities')
+
+
 @torch.no_grad()
 def run(rank):
     raw = weights(rank, True)
@@ -74,15 +101,23 @@ def run(rank):
         buf = dg.SymmBuffer(dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE,
                             num_shared_experts=1, mma_type=mma, shared_w8a8=fp4)
         try:
+            check_prepare(buf, rank, fp4)
             # With uneven input, different ranks select different return schedules.
-            for size in (1, 4, 64, 65, 128, 129, 256, 384, 960, 1024, 1025, 2048, 4096, None):
-                m = size if size is not None else (32, 63, 64, 65, 128, 129, 512, 1024)[rank]
-                x, ids, prob = inputs(rank, m, 127, masked=size in (4, 65, 129, 960, 2048))
-                if fp4:
-                    buf.prepare_fp4_fp8_inputs(x)
+            sizes = (1, 3, 4, 16, 17, 64, 65, 128, 129, 256, 384, 960, 1024, 1025, 2048, 4096,
+                     (32, 63, 64, 65, 128, 129, 512, 1024), (1, 3, 4, 16, 17, 129, 512, 1024),
+                     (1026, 1152, 1279, 1536, 2048, 3072, 3968, 4096))
+            for size in sizes:
+                m = size[rank] if isinstance(size, tuple) else size
+                x, ids, prob = inputs(rank, m, 127, masked=size in (4, 17, 65, 129, 960, 2048))
+                if size == 64:
+                    # Keep the original input preparation under test.
+                    if fp4:
+                        buf.prepare_fp4_fp8_inputs(x)
+                    else:
+                        buf.x[:m], buf.x_sf[:m] = quantize(x)
+                    buf.topk_idx[:m], buf.topk_weights[:m] = ids, prob
                 else:
-                    buf.x[:m], buf.x_sf[:m] = quantize(x)
-                buf.topk_idx[:m], buf.topk_weights[:m] = ids, prob
+                    buf.prepare_w4_inputs(x, ids, prob)
                 # Exercise the lookup and arithmetic fallback using the same binary.
                 cases = [('situglu', (10., 10.))]
                 if size in (384, 4096):
@@ -92,7 +127,10 @@ def run(rank):
                     dg.fp8_fp4_mega_moe(out, *routed, buf, *local, activation=activation,
                                         situglu_betas=betas, low_latency=m <= 1025)
                     align()
-                    rows = torch.linspace(0, m - 1, min(m, 32)).round().long().npu()
+                    # The reference all-gather needs equal sample counts on all ranks.
+                    # Repeat rows for short ranks so every local row is still covered.
+                    samples = 32 if isinstance(size, tuple) else min(m, 32)
+                    rows = torch.linspace(0, m - 1, samples).round().long().npu()
                     ref = reference(rank, raw, shared, x[rows], ids[rows], prob[rows], fp4, activation, betas)
                     result = measure(out[rows], ref)
                     assert result['ok'] and out.isfinite().all(), (rank, mma, m, activation, betas, result)

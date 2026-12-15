@@ -4,7 +4,7 @@
 
 namespace deep_gemm::m2_prepare {
 
-template <uint32_t kCols>
+template <uint32_t kCols, bool kFP4 = false>
 __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
                                      __ubuf__ uint16_t* scales) {
     static_assert(kCols % 256 == 0);
@@ -27,7 +27,8 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
         asc_and(hi, reinterpret_cast<vector_uint16_t&>(odd), magnitude_mask, mask);
         asc_max(maxima, lo, hi, mask);
         asc_reduce_max_datablock(maxima, maxima, mask);
-        constexpr uint16_t bias = (8 << 7) - 31;
+        // CANN scale_alg=0 for E2M1, scale_alg=1 for E4M3.
+        constexpr uint16_t bias = kFP4 ? (2 << 7) : (8 << 7) - 31;
         asc_max_scalar(exponents, maxima, bias, mask);
         asc_add_scalar(exponents, exponents, uint16_t(-bias), mask);
         asc_shiftright_scalar(exponents, exponents, 7, mask);
@@ -38,6 +39,12 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
         asc_add_scalar(sf_index, lane, uint16_t(offset / 64), mask);
         asc_scatter(scales, reinterpret_cast<vector_uint16_t&>(sf), sf_index, asc_create_mask_b16(PAT_VL4));
         math::get_ue8m0_sf_inv(inv_table, exponents);
+        if constexpr (kFP4) {
+            // DynamicMxQuantV3 scale_alg=0 flushes MX groups below the E2M1 range.
+            asc_eq_scalar(exceptional, exponents, uint16_t(0), mask);
+            auto& inverse_bits = reinterpret_cast<vector_uint16_t&>(inv_table);
+            asc_select(inverse_bits, zero, inverse_bits, exceptional);
+        }
         asc_gather(inverse, inv_table, group);
         asc_mul(even, even, inverse, mask);
         asc_mul(odd, odd, inverse, mask);
@@ -46,22 +53,37 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
         asc_eq_scalar(exceptional, selected, uint16_t(255), mask);
         asc_select(lo, zero, reinterpret_cast<vector_uint16_t&>(even), exceptional);
         asc_select(hi, zero, reinterpret_cast<vector_uint16_t&>(odd), exceptional);
-        vector_float y[4];
-        asc_bfloat162float(y[0], reinterpret_cast<vector_bfloat16_t&>(lo), mask);
-        asc_bfloat162float(y[1], reinterpret_cast<vector_bfloat16_t&>(hi), mask);
-        asc_bfloat162float_v2(y[2], reinterpret_cast<vector_bfloat16_t&>(lo), mask);
-        asc_bfloat162float_v2(y[3], reinterpret_cast<vector_bfloat16_t&>(hi), mask);
-        vector_fp8_e4m3fn_t fp8[4];
-        asc_float2e4m3_rn_sat(fp8[0], y[0], bytes);
-        asc_float2e4m3_rn_sat_v2(fp8[1], y[1], bytes);
-        asc_float2e4m3_rn_sat_v3(fp8[2], y[2], bytes);
-        asc_float2e4m3_rn_sat_v4(fp8[3], y[3], bytes);
-        auto& packed = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
-        vector_uint8_t result;
-        asc_or(result, packed[0], packed[1], bytes);
-        asc_or(result, result, packed[2], bytes);
-        asc_or(result, result, packed[3], bytes);
-        asc_storealign(output + offset, result, bytes);
+        if constexpr (kFP4) {
+            // Undo the deinterleaved load before packing adjacent low/high nibbles.
+            vector_uint16_t halves[2];
+            asc_intlv(halves[0], halves[1], lo, hi);
+            const auto pairs = asc_create_mask_b32(PAT_ALL);
+            #pragma unroll
+            for (uint32_t part = 0; part < 2; ++part) {
+                vector_fp4x2_e2m1_t packed;
+                asc_bfloat162e2m1x2_rn(packed, reinterpret_cast<vector_bfloat16_t&>(halves[part]),
+                                       pairs, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output + offset / 2 + part * 64),
+                                            reinterpret_cast<vector_uint32_t&>(packed), pairs);
+            }
+        } else {
+            vector_float y[4];
+            asc_bfloat162float(y[0], reinterpret_cast<vector_bfloat16_t&>(lo), mask);
+            asc_bfloat162float(y[1], reinterpret_cast<vector_bfloat16_t&>(hi), mask);
+            asc_bfloat162float_v2(y[2], reinterpret_cast<vector_bfloat16_t&>(lo), mask);
+            asc_bfloat162float_v2(y[3], reinterpret_cast<vector_bfloat16_t&>(hi), mask);
+            vector_fp8_e4m3fn_t fp8[4];
+            asc_float2e4m3_rn_sat(fp8[0], y[0], bytes);
+            asc_float2e4m3_rn_sat_v2(fp8[1], y[1], bytes);
+            asc_float2e4m3_rn_sat_v3(fp8[2], y[2], bytes);
+            asc_float2e4m3_rn_sat_v4(fp8[3], y[3], bytes);
+            auto& packed = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
+            vector_uint8_t result;
+            asc_or(result, packed[0], packed[1], bytes);
+            asc_or(result, result, packed[2], bytes);
+            asc_or(result, result, packed[3], bytes);
+            asc_storealign(output + offset, result, bytes);
+        }
     }
 }
 
@@ -78,13 +100,14 @@ struct PrepareInputs {
         set_intra_block(PIPE_FIX, 1, 0);
     }
 
-    template <uint32_t kWidth, uint32_t kCols>
+    template <uint32_t kWidth, uint32_t kCols, bool kFP4 = false>
     static __aicore__ void quantize_input(gm_ptr<bfloat16_t> x, uintptr_t data, uintptr_t sf,
                                          uint32_t rows, uint32_t aiv, uint32_t num_aivs) {
         static_assert(kWidth % kCols == 0);
         constexpr uint32_t buffers = kFullRow ? 2 : 1;
         constexpr ub_ptr<bfloat16_t> input(1, kCols);
-        constexpr ub_ptr<uint8_t> output(1, kCols, input.offset(buffers));
+        constexpr uint32_t kBytes = kFP4 ? kCols / 2 : kCols;
+        constexpr ub_ptr<uint8_t> output(1, kBytes, input.offset(buffers));
         constexpr ub_ptr<uint16_t> scales(1, aligned(kCols / 64, 16u), output.offset(buffers));
         static_assert(scales.offset(buffers) + 1024 <= UBSizeBytes);
         uint32_t iteration = 0;
@@ -98,10 +121,10 @@ struct PrepareInputs {
             copy_gm_to_ub(input[slot], x.ptr() + tile * kCols, 1, kCols * 2, kCols * 2, kCols * 2);
             asc_sync_notify(PIPE_MTE2, PIPE_V, event);
             asc_sync_wait(PIPE_MTE2, PIPE_V, event);
-            quantize_rows<kCols>(input[slot].ptr(), output[slot].ptr(), scales[slot].ptr());
+            quantize_rows<kCols, kFP4>(input[slot].ptr(), output[slot].ptr(), scales[slot].ptr());
             asc_sync_notify(PIPE_V, PIPE_MTE3, event);
             asc_sync_wait(PIPE_V, PIPE_MTE3, event);
-            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(data) + tile * kCols, output[slot].ptr(), 1, kCols, kCols);
+            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(data) + tile * kBytes, output[slot].ptr(), 1, kBytes, kBytes);
             copy_ub_to_gm(reinterpret_cast<__gm__ uint16_t*>(sf) + tile * (kCols / 64), scales[slot].ptr(), 1, kCols / 64, kCols / 32);
             asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
             if constexpr (!kFullRow) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);

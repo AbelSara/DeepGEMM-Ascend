@@ -28,6 +28,7 @@ class SymmBuffer:
     local E4M3 input and packed UE8M0 scales to shared_l1_acts and
     shared_l1_acts_sf before each call. Routed x and x_sf still take packed FP4.
     prepare_fp4_fp8_inputs can populate both input views from BF16.
+    prepare_w4_inputs also copies the selected expert IDs and probabilities.
     Use the same mma_type in transform_weights_for_mega_moe.
 
     fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
@@ -113,6 +114,41 @@ class SymmBuffer:
             x = x.contiguous()
             _C._dynamic_mx_quant_into(x, self.x[:m], self.x_sf[:m], fp4_scale_alg)
             _C._dynamic_mx_quant_into(x, self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m], fp8_scale_alg)
+
+    def prepare_w4_inputs(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor) -> None:
+        """Populate a regular W4 buffer from BF16 input and the selected routes.
+
+        W4A4 uses scale algorithm 0 and a separate FP8 shared input. W4A8
+        reuses one FP8 input (algorithm 1). Pass exactly the routed columns.
+        With EP8, 512 experts, H=I=1536 and Top-12, contiguous BF16, int64
+        and FP32 tensors can use one kernel for up to 1024 tokens per rank.
+        """
+        if (self.handle is None or self.m2_projected or self.mma_type == 'fp8xfp8+fp8xfp8' or
+                self.num_shared_experts != 1 or (self.linear1_fp4 and not (self.linear2_fp4 and self.shared_w8a8))):
+            raise ValueError("expected a regular W4A4 or W4A8 buffer with one W8A8 shared expert")
+        if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > self.num_max_tokens_per_rank or
+                x.dtype != torch.bfloat16 or x.device != self.x.device):
+            raise ValueError("expected BF16 input [M, hidden] on the buffer device within capacity")
+        m = x.shape[0]
+        if (topk_idx.shape != (m, self.num_topk) or topk_weights.shape != topk_idx.shape or
+                topk_idx.device != x.device or topk_weights.device != x.device or
+                topk_idx.dtype not in (torch.int32, torch.int64) or topk_weights.dtype not in (torch.float32, torch.bfloat16)):
+            raise ValueError("expected integer indices and FP32 or BF16 probabilities [M, topk] on the input device")
+        if not m:
+            return
+        if (m <= 1024 and self.group.size() == 8 and self.num_experts == 512 and self.num_topk == 12 and
+                self.hidden == self.intermediate_hidden == 1536 and
+                x.is_contiguous() and topk_idx.is_contiguous() and topk_weights.is_contiguous() and
+                topk_idx.dtype == torch.int64 and topk_weights.dtype == torch.float32):
+            if _C._prepare_w4_inputs(x, topk_idx, topk_weights, self.topk_idx[:m], self.topk_weights[:m],
+                                     self.x[:m], self.x_sf[:m], self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m]):
+                return
+        if self.linear1_fp4:
+            self.prepare_fp4_fp8_inputs(x)
+        else:
+            _C._dynamic_mx_quant_into(x.contiguous(), self.x[:m], self.x_sf[:m], 1)
+        self.topk_idx[:m].copy_(topk_idx)
+        self.topk_weights[:m].copy_(topk_weights)
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""

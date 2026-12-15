@@ -465,7 +465,53 @@ static void __instantiate() {{
         launch(route_args);
 }
 
+static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& ids, const torch::Tensor& weights,
+                              const torch::Tensor& dst_ids, const torch::Tensor& dst_weights,
+                              const torch::Tensor& routed, const torch::Tensor& routed_sf,
+                              const torch::Tensor& shared, const torch::Tensor& shared_sf) {
+    DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 and x.dim() == 2);
+    const int64_t rows = x.size(0);
+    DJ_HOST_ASSERT(rows > 0 and rows <= 1024);
+    const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t cols) {
+        DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
+                       t.dim() == 2 and t.size(0) == rows and t.size(1) == cols);
+    };
+    check(x, at::kBFloat16, 1536);
+    check(ids, at::kLong, 12);
+    check(weights, at::kFloat, 12);
+    check(dst_ids, at::kLong, 12);
+    check(dst_weights, at::kFloat, 12);
+    const bool dual = routed.scalar_type() == at::kChar;
+    check(routed, dual ? at::kChar : at::kFloat8_e4m3fn, dual ? 768 : 1536);
+    check(routed_sf, at::kShort, 24);
+    check(shared, at::kFloat8_e4m3fn, 1536);
+    check(shared_sf, at::kShort, 24);
+    // Up to eight lanes copy routes. Leave at least one lane for each MX format.
+    const auto cores = 2 * static_cast<uint32_t>(runtime->get_num_sms());
+    // Raw DMA expects plain input storage. The outputs are views of SymmBuffer.
+    if (cores < 10 or not has_plain_storage(x) or not has_plain_storage(ids) or not has_plain_storage(weights))
+        return false;
+    const c10::DeviceGuard guard(x.device());
+    const auto code = std::format(R"(
+#include <deep_gemm/regular_prepare.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::regular_prepare<{}>);
+}}
+)", dual);
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("regular_prepare", code);
+        return true;
+    }
+    const auto kernel = jit->compile("regular_prepare", code);
+    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = static_cast<int>(cores)},
+                x.data_ptr(), ids.data_ptr(), weights.data_ptr(), dst_ids.data_ptr(), dst_weights.data_ptr(),
+                routed.data_ptr(), routed_sf.data_ptr(), shared.data_ptr(), shared_sf.data_ptr(),
+                static_cast<uint32_t>(rows), cores);
+    return true;
+}
+
 static void register_apis(py::module_& m) {
+    m.def("_prepare_w4_inputs", &try_prepare_w4_inputs);
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
           py::arg("routes") = py::none(), py::arg("decode") = false);

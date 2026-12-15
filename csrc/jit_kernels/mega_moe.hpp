@@ -57,11 +57,15 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
     // Row ownership and the dispatch-ready count are local to each rank.
-    const bool balance_decode_rows = (config.m2_projected or regular_w4) and is_low_latency and args.num_tokens <= 64;
+    // Packed W4A8 keeps AIV0 busy expanding weights. It benefits from peer
+    // returns earlier than native W4A4, which also repartitions Linear1.
+    const uint32_t small_m_limit = regular_w4 ? (config.linear2_fp4 ? 16u : 3u) : 64u;
+    const bool balance_decode_rows = (config.m2_projected or regular_w4) and is_low_latency and
+        args.num_tokens <= small_m_limit;
     // Keep rows for a destination contiguous on the rank that computes the expert.
     const bool projected_ep8 = config.m2_projected and config.num_ranks == 8 and
         config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1;
-    const bool peer_return = is_low_latency and args.num_tokens > 64 and
+    const bool peer_return = is_low_latency and args.num_tokens > small_m_limit and
         ((projected_ep8 and args.num_tokens <= 128) or (regular_w4 and args.num_tokens <= 1024));
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>

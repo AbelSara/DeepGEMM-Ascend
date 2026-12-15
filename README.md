@@ -178,6 +178,53 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### Regular EP8 W4A4 and W4A8 from BF16 inputs
+
+Use one local W8A8 shared expert and two routed layers of the same type.
+This example has no projections. `raw` contains two sharded FP4 weight/scale
+pairs and `shared` contains two local FP8 weight/scale pairs. Initialize HCCL
+and set the local NPU first. Prepare these weights and the buffer once per layout.
+
+```python
+import torch
+import deep_gemm as dg
+
+mma = "fp4xfp4+fp4xfp4"  # W4A4. Set "fp8xfp4+fp8xfp4" for W4A8.
+routed = dg.transform_weights_for_mega_moe(*raw, mma_type=mma)
+local = dg.transform_weights_for_mega_moe(*shared, mma_type=mma)
+buf = dg.SymmBuffer(torch.distributed.group.WORLD, 512, 32768, 12, 1536, 1536,
+                    num_shared_experts=1, mma_type=mma, shared_w8a8=mma == "fp4xfp4+fp4xfp4")
+
+# Run these steps on the same stream for each batch, optionally in an NPU graph.
+m = x.shape[0]
+use_ll = (m <= 1024) if mma == "fp4xfp4+fp4xfp4" else (m < 640)
+y = torch.empty_like(x)
+buf.prepare_w4_inputs(x, topk_idx, topk_weights)
+dg.fp8_fp4_mega_moe(y, *routed, buf, *local, activation="situglu",
+                    situglu_betas=(10., 10.), low_latency=use_ll)
+```
+
+Pass BF16 `x[M, 1536]`, int64 expert IDs and FP32 probabilities of shape
+`[M, 12]` on the buffer device. The shared output is added with unit weight.
+Use the same template across ranks. With unequal local M, choose a common
+`low_latency` value before calling the layer. Leaving the flag unset
+selects throughput for this capacity. Call `buf.destroy()` after all ranks finish
+using it.
+
+The example uses an empirical policy for equal batches on 950DT with this
+shape. W4A4 favored low latency through 1024 tokens per rank. For W4A8,
+the two templates differed by less than 2% in median latency at 512, 544,
+576 and 608 tokens. Low latency had the lower P95 across those sizes.
+At 640 through 1024, throughput had the lower median on every sampled route.
+For tail-sensitive workloads, compare both templates with your actual routes.
+
+For contiguous plain tensors and M up to 1024, the helper fuses route copies
+and MX quantization on this EP8 shape. W4A4 prepares packed E2M1 with scale
+algorithm 0 and a separate E4M3 input with algorithm 1. W4A8 reuses E4M3
+for all experts. Larger batches, strided views, int32 IDs or BF16 probabilities
+use CANN quantization and separate copies. Existing prequantized calls still work.
+See [the EP8 test](tests/test_regular_w4_ep8.py) for a runnable example.
+
 #### M2 projected MegaMoE activations
 
 Create the projected buffer with `m2_projected=True`. It defaults to SiTUGLU.
