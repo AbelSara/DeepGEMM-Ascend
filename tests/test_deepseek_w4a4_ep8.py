@@ -48,7 +48,8 @@ def check_schedules(buf, rank):
     local = dg.transform_weights_for_mega_moe(*shared, mma_type=buf.mma_type)
     gen.manual_seed(541 + rank)
     for size in (1, 2, 3, 4, 5, 16, 32, 63, 64, 65, 127, 128, 129,
-                 (1, 4, 5, 32, 64, 65, 128, 129)):
+                 (1, 4, 5, 32, 64, 65, 128, 129), 1025, 2048, 3072, 4096,
+                 (4, 128, 1024, 1025, 1536, 2048, 3072, 4096)):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)

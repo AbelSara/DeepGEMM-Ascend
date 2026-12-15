@@ -498,7 +498,8 @@ constexpr bool kPullWithWeights = not kLowLatency and not kRMSNorm and
     kWorkspace.config.regular_w4_ep8() and not kWorkspace.config.linear1_fp4 and
     kWorkspace.config.num_max_tokens_per_rank >= 4096;
 
-template <const auto& kWorkspace, bool kLowLatency, bool kBalanceDecodeRows, bool kPeerReturn, uint32_t kStages = kNumPullStages>
+template <const auto& kWorkspace, bool kLowLatency, bool kBalanceDecodeRows, bool kPeerReturn,
+          uint32_t kStages = kNumPullStages, bool kOverlapSharedDispatch = false>
 struct DispatchPull {
     // Keep the double-buffered Cube path for sparse Top-6. Only dispatch
     // ownership, completion polling and destination grouping change.
@@ -506,10 +507,13 @@ struct DispatchPull {
     static constexpr bool kBalanceDispatch = kBalanceDecodeRows or kSparseDeepSeek or
         (kLowLatency and kWorkspace.config.regular_w4_ep8());
     static constexpr bool kUnitStride = kSparseDeepSeek or (kPeerReturn and kWorkspace.config.regular_w4_ep8());
+    // Overlap is selected for 1-2 expected M tiles per expert in throughput
+    // mode. A single counter avoids three polling loads for these short waves.
+    static constexpr bool kShortPrefill = kOverlapSharedDispatch and kWorkspace.config.deepseek_w4a4_ep8();
     // The producer and all consumers must agree on the number of counters.
     // The reserved workspace layout stays unchanged.
     static constexpr uint32_t kProgressShards = comm::kActiveProgressShards<
-        kBalanceDecodeRows or kSparseDeepSeek or kWorkspace.config.regular_w4_ep8()>;
+        kBalanceDecodeRows or kSparseDeepSeek or kShortPrefill or kWorkspace.config.regular_w4_ep8()>;
     static constexpr uint32_t kInputRowBytes = kWorkspace.config.hidden / (kWorkspace.config.linear1_fp4 ? 2 : 1);
 
     __gm__ uint32_t* src_m_end = nullptr;
@@ -859,7 +863,8 @@ template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool 
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
-    using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn>;
+    using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn,
+                              kNumPullStages, kOverlapSharedDispatch>;
     constexpr bool kBalanceDispatch = Pull::kBalanceDispatch;
     constexpr uint32_t kProgressShards = Pull::kProgressShards;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
@@ -1183,7 +1188,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr uint32_t kPullDepth = kSplitThroughputEpilogue<kWorkspace, kLowLatency> and
         kConfig.regular_w4_ep8() ? kNumPrefillPullStages : kNumPullStages;
     static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
-    using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn, kPullDepth>;
+    using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn,
+                              kPullDepth, kOverlapSharedDispatch>;
     constexpr bool kBalanceDispatch = Pull::kBalanceDispatch;
     constexpr uint32_t kProgressShards = Pull::kProgressShards;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
