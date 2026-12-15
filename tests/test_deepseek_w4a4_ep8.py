@@ -31,6 +31,39 @@ def check_prepare(buf, rank):
                 assert torch.equal(scales[:m], sf)
 
 
+def check_schedules(buf, rank):
+    # Compare with the throughput schedule on the same data and rank-local
+    # weights. Include a hot destination and mixed per-rank dispatch choices.
+    shapes = [(4608, 5120), (5120, 2304)]
+    gen = torch.Generator(device='npu').manual_seed(2017 + rank)
+    raw = []
+    for n, k in shapes:
+        pairs = [quantize(torch.randn((n, k), generator=gen, device='npu', dtype=torch.bfloat16) * 0.05, True)
+                 for _ in range(48)]
+        raw.append(tuple(torch.stack(values) for values in zip(*pairs)))
+    gen.manual_seed(401)
+    shared = [quantize(torch.randn(shape, generator=gen, device='npu', dtype=torch.bfloat16) * 0.05)
+              for shape in shapes]
+    routed = dg.transform_weights_for_mega_moe(*raw, mma_type=buf.mma_type)
+    local = dg.transform_weights_for_mega_moe(*shared, mma_type=buf.mma_type)
+    gen.manual_seed(541 + rank)
+    for size in (1, 2, 3, 4, 5, (1, 4, 5, 2, 8, 3, 64, 129)):
+        m = size[rank] if isinstance(size, tuple) else size
+        x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
+        logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
+        if size in (2, 4):
+            ids[:] = torch.arange(6, device='npu')
+            ids[0, ::2] = -1
+        buf.prepare_w4_inputs(x, ids, logits.softmax(-1))
+        expected = torch.empty_like(x)
+        actual = torch.empty_like(x)
+        for ll, out in ((False, expected), (True, actual)):
+            out.fill_(float('nan'))
+            dg.fp8_fp4_mega_moe(out, *routed, buf, *local, activation='swiglu', activation_clamp=7.,
+                                low_latency=ll)
+        assert torch.isfinite(actual).all() and torch.equal(expected, actual), (rank, size)
+
+
 if __name__ == '__main__':
     rank = int(os.environ['LOCAL_RANK'])
     torch.npu.set_device(rank)
@@ -41,9 +74,10 @@ if __name__ == '__main__':
                             mma_type='fp4xfp4+fp4xfp4', shared_w8a8=True)
         try:
             check_prepare(buf, rank)
+            check_schedules(buf, rank)
             dist.barrier()
             if not rank:
-                print('DeepSeek W4A4 input preparation passed on all 8 ranks')
+                print('DeepSeek W4A4 input preparation and schedules passed on all 8 ranks')
         finally:
             buf.destroy()
     finally:

@@ -500,11 +500,16 @@ constexpr bool kPullWithWeights = not kLowLatency and not kRMSNorm and
 
 template <const auto& kWorkspace, bool kLowLatency, bool kBalanceDecodeRows, bool kPeerReturn, uint32_t kStages = kNumPullStages>
 struct DispatchPull {
-    static constexpr bool kBalanceDispatch = kBalanceDecodeRows or (kLowLatency and kWorkspace.config.regular_w4_ep8());
-    static constexpr bool kUnitStride = kPeerReturn and kWorkspace.config.regular_w4_ep8();
+    // Keep the double-buffered Cube path for sparse Top-6. Only dispatch
+    // ownership, completion polling and destination grouping change.
+    static constexpr bool kSparseDeepSeek = kPeerReturn and kWorkspace.config.deepseek_w4a4_ep8();
+    static constexpr bool kBalanceDispatch = kBalanceDecodeRows or kSparseDeepSeek or
+        (kLowLatency and kWorkspace.config.regular_w4_ep8());
+    static constexpr bool kUnitStride = kSparseDeepSeek or (kPeerReturn and kWorkspace.config.regular_w4_ep8());
     // The producer and all consumers must agree on the number of counters.
     // The reserved workspace layout stays unchanged.
-    static constexpr uint32_t kProgressShards = comm::kActiveProgressShards<kBalanceDecodeRows or kWorkspace.config.regular_w4_ep8()>;
+    static constexpr uint32_t kProgressShards = comm::kActiveProgressShards<
+        kBalanceDecodeRows or kSparseDeepSeek or kWorkspace.config.regular_w4_ep8()>;
     static constexpr uint32_t kInputRowBytes = kWorkspace.config.hidden / (kWorkspace.config.linear1_fp4 ? 2 : 1);
 
     __gm__ uint32_t* src_m_end = nullptr;
@@ -849,11 +854,12 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kBalanceDecodeRows>
+template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK,
+          bool kBalanceDecodeRows, bool kPeerReturn>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
-    using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, false>;
+    using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn>;
     constexpr bool kBalanceDispatch = Pull::kBalanceDispatch;
     constexpr uint32_t kProgressShards = Pull::kProgressShards;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
@@ -1218,7 +1224,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // Scale contiguous sends with the expected per-peer load, keeping at
     // least four rows per turn to amortize progress polling.
     const uint32_t return_rows = not kLowLatency ? kThroughputRows :
-        (kPeerReturn and kConfig.regular_w4_ep8() ? max(4u, ceil_div(num_tokens, 64u)) : 1u);
+        (Pull::kUnitStride ? max(4u, ceil_div(num_tokens, 64u)) : 1u);
     constexpr bool kAssist = kAssistDecodeEpilogue<kWorkspace, kLowLatency, kBalanceDecodeRows>;
     constexpr bool kEarlyCombine = kPipelineSplitCombine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;
     constexpr uint32_t kOffsetsStart = (kWeightPull or (kEarlyCombine and not kAiv0)) ? ub_pull_token.addr : ub_pull_sf.offset(kPullDepth);
@@ -1750,7 +1756,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(buffer, num_tokens, rank_idx, weights, core_idx);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows,
+                          kPeerReturn>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 

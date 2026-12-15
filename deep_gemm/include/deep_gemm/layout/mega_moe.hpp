@@ -69,6 +69,12 @@ struct Config {
                (not linear1_fp4 or (linear2_fp4 and shared_w8a8));
     }
 
+    constexpr __aicore__ bool deepseek_w4a4_ep8() const {
+        return not m2_projected and num_ranks == 8 and num_experts == 384 and
+               num_topk == 6 and num_shared_experts == 1 and hidden == 5120 and
+               intermediate_hidden == 2304 and linear1_fp4 and linear2_fp4 and shared_w8a8;
+    }
+
     const bool combine_shared = num_shared_experts > 0 and not m2_projected;
     const uint32_t shared_hidden = m2_projected ? 3072 : hidden;
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
