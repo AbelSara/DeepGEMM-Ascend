@@ -65,9 +65,9 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     // Keep rows for a destination contiguous on the rank that computes the expert.
     const bool projected_ep8 = config.m2_projected and config.num_ranks == 8 and
         config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1;
-    // With at most four local tokens, most DeepSeek experts have no rows
-    // for a given destination. Skip their return polls and group the rest.
-    const bool sparse_deepseek = config.deepseek_w4a4_ep8() and args.num_tokens <= 4 and
+    // Group DeepSeek returns by destination for small batches. Under uniform
+    // EP8 traffic this is at most eight rows per expert on average.
+    const bool sparse_deepseek = config.deepseek_w4a4_ep8() and args.num_tokens <= 64 and
         not args.situglu and args.rms_weight == nullptr and args.y.scalar_type() == torch::kBFloat16;
     const bool peer_return = is_low_latency and (sparse_deepseek or
         (args.num_tokens > small_m_limit and

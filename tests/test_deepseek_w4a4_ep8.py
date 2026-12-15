@@ -15,7 +15,7 @@ from test_m2_routed_moe import quantize
 
 def check_prepare(buf, rank):
     gen = torch.Generator(device='npu').manual_seed(127 + rank)
-    for m in (1, 2, 3, 4, 5, 17, 129):
+    for m in (1, 2, 3, 4, 5, 17, 32, 63, 64, 65, 127, 128, 129):
         for narrow in (False, True):
             x = torch.randn((m, 5120 + 32 * narrow), device='npu', dtype=torch.bfloat16, generator=gen)[:, :5120]
             prob, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6, sorted=False)
@@ -47,11 +47,12 @@ def check_schedules(buf, rank):
     routed = dg.transform_weights_for_mega_moe(*raw, mma_type=buf.mma_type)
     local = dg.transform_weights_for_mega_moe(*shared, mma_type=buf.mma_type)
     gen.manual_seed(541 + rank)
-    for size in (1, 2, 3, 4, 5, (1, 4, 5, 2, 8, 3, 64, 129)):
+    for size in (1, 2, 3, 4, 5, 16, 32, 63, 64, 65, 127, 128, 129,
+                 (1, 4, 5, 32, 64, 65, 128, 129)):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
-        if size in (2, 4):
+        if size in (2, 4, 16, 64):
             ids[:] = torch.arange(6, device='npu')
             ids[0, ::2] = -1
         buf.prepare_w4_inputs(x, ids, logits.softmax(-1))

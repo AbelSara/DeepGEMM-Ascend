@@ -478,7 +478,7 @@ static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& i
     };
     const bool dual = routed.scalar_type() == at::kChar;
     const auto hidden = x.size(1);
-    DJ_HOST_ASSERT(hidden == 1536 or (dual and hidden == 5120 and rows <= 4));
+    DJ_HOST_ASSERT(hidden == 1536 or (dual and hidden == 5120 and rows <= 128));
     const int64_t topk = hidden == 5120 ? 6 : 12;
     check(x, at::kBFloat16, hidden);
     check(ids, at::kLong, topk);
