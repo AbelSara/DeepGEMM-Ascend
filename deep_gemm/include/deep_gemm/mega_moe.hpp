@@ -103,6 +103,12 @@ __aicore__ inline bool aiv0_owns_gemm(bool is_linear1, bool is_shared, const sch
     return is_linear1 and (wave & 1) == 0;
 }
 
+// Release local output ring slots to Cube independently of remote
+// prefix updates. Every published prefix must still end on a release.
+template <bool kNativePull>
+constexpr uint32_t kReleaseMBlocks = kNativePull ? 4 : kNumCompletionMBlocks;
+static_assert(kNumCompletionMBlocks % kReleaseMBlocks<true> == 0);
+
 // Two 128-row epilogue buffers per Linear1 M-block on each participating AIV
 constexpr uint32_t kNumEpilogueStages = 2;
 constexpr uint32_t STORE_BLOCK_M = BLOCK_M / kNumEpilogueStages;
@@ -150,6 +156,7 @@ struct CombineReduceState {
     uint32_t num_remaining_tokens;
 
     bool shared_output_ready = false;
+    bool all_routes_valid = false;  // Saved only while resuming the same Top-6 token
     uint32_t blocking_rank_idx = 0;
     uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
 
@@ -327,7 +334,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         }
 
         // Reuse first-chunk validity checks when loading the inputs.
-        bool all_routes_valid = state.channel_idx == 0;
+        constexpr bool kBatchTop6 = kBatchRoutes and kConfig.deepseek_w4a4_ep8();
+        bool all_routes_valid = state.channel_idx == 0 or (kBatchTop6 and state.all_routes_valid);
         if (state.channel_idx == 0) {
             uint64_t metadata = 0;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++ topk_slot_idx) {
@@ -342,6 +350,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     return false;
                 }
             }
+            // Only cache a completed check. An unready route advances to another token.
+            if constexpr (kBatchTop6)
+                state.all_routes_valid = all_routes_valid;
         }
 
         for (uint32_t channel_base = state.channel_idx; channel_base < kConfig.hidden; channel_base += num_chunk_channels) {
@@ -353,7 +364,18 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
 
             // Pack valid routed inputs, then shared output, preserving accumulation order.
             uint32_t num_inputs = 0;
-            if constexpr (kBatchRoutes) {
+            if constexpr (kBatchTop6) {
+                // The shared row follows the six routed slots. Gather the same
+                // channel slice of all seven in order, even after a partial reduce.
+                if (all_routes_valid) {
+                    constexpr uint64_t kSlotBytes = uint64_t{kConfig.num_max_tokens_per_rank} *
+                                                    kConfig.hidden * sizeof(bfloat16_t);
+                    const auto src = combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden + channel_base;
+                    copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr(), src, kNumInputs, num_channels,
+                                  kSlotBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    num_inputs = kNumInputs;
+                }
+            } else if constexpr (kBatchRoutes) {
                 static_assert(kConfig.num_topk == 12);
                 // With a shared expert, slot 12 follows the routed slots. Include
                 // it in the second transfer after checking shared_output_ready.
@@ -401,7 +423,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     return true;
 }
 
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type,
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kNativePull, typename rmsnorm_type,
           typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
@@ -427,7 +449,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         notify<PIPE_MTE2, PIPE_V>(kReduceFull);
         wait<PIPE_MTE2, PIPE_V>(kReduceFull);
     }
-    constexpr bool kBatchRoutes = kPipelineSplitCombine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type> or
+    constexpr bool kBatchRoutes = kNativePull or kPipelineSplitCombine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type> or
         (not kLowLatency and not kRMSNorm and std::is_same_v<rmsnorm_type, bfloat16_t> and kConfig.regular_w4_ep8());
     constexpr uint32_t kPreloadStages = not kLowLatency or kRMSNorm or
         kConfig.num_topk + kConfig.combine_shared >= 32 or ub_reduce_inputs.shape_n < kConfig.hidden ?
@@ -1095,7 +1117,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                             continue;
 
                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
-                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+                            constexpr uint32_t kRelease = kReleaseMBlocks<kNativePull>;
+                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kRelease) * kRelease;
                             comm::wait_for_block<kWorkspace, kProgressShards>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
                         }
@@ -1650,7 +1673,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
-                (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
+                (push.pool_block_idx % kReleaseMBlocks<kNativePull> == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
         }
     };
@@ -1706,7 +1729,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         }
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if ((not kWeightPull or kNativePull) and not kSplitEpilogue and not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
-            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
+            advance_combine_reduce<kWorkspace, kRMSNorm, false, 0, kNativePull>(
+                buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
@@ -1727,7 +1751,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
+    combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kNativePull>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
@@ -1833,7 +1857,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
-        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kNativePull>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
         if constexpr (kLowLatency)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
