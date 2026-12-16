@@ -67,7 +67,7 @@ def check_schedules(buf, rank):
 
     # Compare wide prefill with the same rows scheduled in small batches.
     # Chunk all ranks the same number of times, including across the cutover.
-    for size in (4097, 6144, 6145, (4096, 4097, 6143, 6144, 8192, 12288, 16384, 32768),
+    for size in (4097, 6144, 6145, 6146, (4096, 4097, 6143, 6144, 8192, 12288, 16384, 32768),
                  (6143, 6144, 6145, 8193, 16385, 20480, 24576, 32767), 32768):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
@@ -85,6 +85,12 @@ def check_schedules(buf, rank):
             ids[::3, 1::2] = -1
             ids[1::7] = -1
             ids[2::11, 0] = -1
+        elif size == 6146:
+            # Follow full blocks with 32 remote experts of lengths 1 through 32.
+            # Rotated lanes with no rows must still publish send completion.
+            ids[:] = rank * 48 + torch.arange(6, device='npu')
+            tails = [i for i in range(32) for _ in range(i + 1)]
+            ids[:len(tails), 0] = ((rank + 1) % 8) * 48 + 6 + torch.tensor(tails, device='npu')
         elif isinstance(size, tuple):
             ids[::8] = torch.arange(6, device='npu')
             ids[::16, ::2] = -1

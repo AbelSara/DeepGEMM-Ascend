@@ -1354,6 +1354,10 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     Pull pull{.m_idx_in_block = core_idx};
     const bool track_rows = kBalanceDecodeRows and num_tokens <= 3;
     const auto first_comm_row = [&](uint32_t block) __aicore__ {
+        // Rotate BF16 return ownership across partial expert blocks. Seven
+        // visits every lane before repeating. Dispatch keeps its own mapping.
+        if constexpr (kNativePull)
+            return (core_idx + 7 * block) % kNumAICores;
         return Pull::first_row(core_idx, block);
     };
     const auto advance_dispatch_pull = [&]() __aicore__ {
@@ -1678,8 +1682,11 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         }
     };
 
-    // All ones marks final routed combine completion; cores without peers start finished
-    uint64_t published_prefix = core_idx >= kConfig.num_ranks ? ~uint64_t{0} : 0;
+    // Use the last eight AIV1 lanes for DeepSeek prefill prefix publication.
+    // XOR swaps groups 0 and 3 and preserves the peer order within each group.
+    // Other lanes start finished. All lanes still publish local send credits.
+    const uint32_t publisher_idx = kNativePull ? core_idx ^ (kNumAICores - kConfig.num_ranks) : core_idx;
+    uint64_t published_prefix = publisher_idx >= kConfig.num_ranks ? ~uint64_t{0} : 0;
     const auto advance_combine_completion = [&]() __aicore__ {
         if (published_prefix == ~uint64_t{0})
             return;
@@ -1692,7 +1699,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
 
         published_prefix = pool_block_end == num_routed_m_blocks ? ~uint64_t{0} : pool_block_end;
         asc_sync_data_barrier(DSB_DDR);
-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
+        for (uint32_t step_idx = publisher_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
             asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
     };
 
