@@ -72,11 +72,16 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool peer_return = is_low_latency and (sparse_deepseek or
         (args.num_tokens > small_m_limit and
          ((projected_ep8 and args.num_tokens <= 128) or (regular_w4 and args.num_tokens <= 1024))));
+    // Hand dispatch to the weight pipeline only once there are enough
+    // local tiles to hide a pull behind the routed weight transfers.
+    const bool native_pull = not is_low_latency and config.deepseek_w4a4_ep8() and
+        args.num_tokens >= 6144 and not args.situglu and args.rms_weight == nullptr and
+        args.y.scalar_type() == torch::kBFloat16;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -84,7 +89,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return, native_pull);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

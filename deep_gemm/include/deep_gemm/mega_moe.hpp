@@ -55,8 +55,6 @@ constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
 // AIV0: FP4 0–3, full-tile NZ 0–1
 constexpr uint32_t kNumFP4Stages = 4;
-constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPackedFull{0};
-constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPackedEmpty{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kFP4Full{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kFP4Empty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
@@ -666,9 +664,9 @@ struct DispatchPull {
     }
 };
 
-// AIV0: FP4 weights -> FP8 NZ -> L1B
+// AIV0: stage native FP4 or expand FP4 to FP8 NZ before loading L1B.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kShortRoutedK,
-          bool kBalanceDecodeRows, typename rmsnorm_type>
+          bool kBalanceDecodeRows, bool kNativePull, typename rmsnorm_type>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
                                             const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps,
@@ -681,13 +679,17 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     // Weight staging; final reduction reuses UB after MTE3 drains
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
     constexpr ub_ptr<uint8_t> ub_nz(1, L0BSizeBytes, ub_fp4.offset(kNumFP4Stages));
-    // Regular W4A8 throughput reuses the early reduction space for dispatch. Its
-    // reduction begins after the last weight and input stores have retired.
+    // With dispatch on AIV0, local reduction reuses its UB space only
+    // after both weight and input stores retire.
     constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
-    constexpr bool kWeightPull = kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
+    constexpr bool kWeightPull = kNativePull or kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_nz.offset(1));
-    // Pull event IDs 0-4 are free on the dequantization AIV.
-    constexpr uint32_t kWeightPullStages = kNumPrefillPullStages;
+    // Large DeepSeek W4A4 uses events 0-2 for dispatch and 3-4 for GM -> UB -> L1B.
+    // Reduction keeps events 5-7. W4A8 keeps all five dispatch slots.
+    constexpr uint32_t kWeightPullStages = kNativePull ? kNumPullStages : kNumPrefillPullStages;
+    constexpr uint32_t kPackedBase = kNativePull ? kWeightPullStages : 0;
+    constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPackedEmpty{kPackedBase};
+    constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPackedFull{kPackedBase};
     static_assert(kWeightPullStages + kMaxReduceStages <= kNumPipeEvents);
     using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, false, kWeightPullStages>;
     Pull pull{.m_idx_in_block = core_idx};
@@ -710,8 +712,9 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     constexpr uint32_t kTilesPerBlock = kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains;
     const auto pull_inputs = [&]() __aicore__ {
         if constexpr (kWeightPull)
-            pull.template advance<2>(buffer, core_idx, sym_buffer.rank_idx, ceil_div(num_tokens, BLOCK_M), true, false,
-                                     ub_pull_token, ub_pull_sf, ub_offsets, ub_progress_delta);
+            pull.template advance<kNativePull ? 1 : 2>(
+                buffer, core_idx, sym_buffer.rank_idx, ceil_div(num_tokens, BLOCK_M), true, false,
+                ub_pull_token, ub_pull_sf, ub_offsets, ub_progress_delta);
     };
 
     static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
@@ -726,6 +729,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     constexpr uint32_t kDequantStages = kConfig.linear1_fp4 and not kReusePackedUB ? 2 : kNumFP4Stages;
     // The routed-only short-K path reuses the 128 KiB native staging region as four 32 KiB slots.
     constexpr uint32_t kNativeStages = kShortRoutedK ? 4 : (kConfig.linear2_fp4 or kReusePackedUB ? 2 : 1);
+    static_assert(not kNativePull or kPackedBase + kNativeStages <= 5);
     constexpr uint32_t kNativeStageBytes = kShortRoutedK ? BLOCK_N * BLOCK_K / 2 : L0BSizeBytes;
     constexpr ub_ptr<uint8_t> ub_native(1, kNativeStageBytes, kConfig.linear2_fp4 or kReusePackedUB ? 0 : ub_fp4.offset(kDequantStages));
     constexpr bool kSharedNeedsDequant = kConfig.shared_l2_needs_dequant();
@@ -745,7 +749,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     while (true) {
         sched::BlockPhase block_phase;
         // AIV0 must replay the same Linear1 lookahead as AIC, including small decode.
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows, kNativePull>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
         if constexpr (kWeightPull) {
             // The task base is advanced by one complete domain wave, including
@@ -857,14 +861,9 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
         wait<PIPE_MTE3, PIPE_MTE2, kNativeStages>(kPackedEmpty);
 }
 
-// The writer, the ring reuse check and the peer prefix must agree. This
-// controls the publication interval only, never the allocated ring size.
-template <bool kWidePrefill>
-constexpr uint32_t kReturnBatch = kWidePrefill ? 4u : kNumCompletionMBlocks;
-
 // AIC: shared and routed GEMMs
 template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK,
-          bool kBalanceDecodeRows, bool kPeerReturn, bool kWidePrefill>
+          bool kBalanceDecodeRows, bool kPeerReturn, bool kNativePull>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -921,7 +920,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows, kNativePull>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -1087,8 +1086,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                             continue;
 
                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
-                            constexpr uint32_t batch = kReturnBatch<kWidePrefill>;
-                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, batch) * batch;
+                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
                             comm::wait_for_block<kWorkspace, kProgressShards>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
                         }
@@ -1185,16 +1183,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
 // In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
-          bool kBalanceDecodeRows, bool kPeerReturn, bool kWidePrefill, bool kAiv0 = false, typename rmsnorm_type>
+          bool kBalanceDecodeRows, bool kPeerReturn, bool kNativePull, bool kAiv0 = false, typename rmsnorm_type>
 __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, float gate_beta, float up_beta, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     constexpr auto& kConfig = kWorkspace.config;
-    // Five input slots occupy events 0-4. Reduction keeps 5-7.
-    constexpr bool kDeepPull = kWidePrefill or (kSplitThroughputEpilogue<kWorkspace, kLowLatency> and
-        kConfig.regular_w4_ep8());
-    constexpr uint32_t kPullDepth = kDeepPull ? kNumPrefillPullStages : kNumPullStages;
+    constexpr uint32_t kPullDepth = kSplitThroughputEpilogue<kWorkspace, kLowLatency> and
+        kConfig.regular_w4_ep8() ? kNumPrefillPullStages : kNumPullStages;
     static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
     using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn,
                               kPullDepth, kOverlapSharedDispatch>;
@@ -1230,10 +1226,11 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
                                          ub_pull_token.offset(kPullDepth));
 
-    constexpr bool kWeightPull = kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
+    constexpr bool kWeightPull = kNativePull or kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
     constexpr bool kSplitEpilogue = kSplitThroughputEpilogue<kWorkspace, kLowLatency>;
-    // When AIV0 handles pulls, return a full block per turn across the lanes.
-    constexpr uint32_t kThroughputRows = kWeightPull or (kSplitEpilogue and kConfig.regular_w4_ep8()) ?
+    // Native DeepSeek FP4 interleaves two rows of BF16 returns per lane
+    // with epilogue work. The W4A8 weight-pull path sends a full block.
+    constexpr uint32_t kThroughputRows = (kWeightPull and not kNativePull) or (kSplitEpilogue and kConfig.regular_w4_ep8()) ?
         ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep;
     // Scale contiguous sends with the expected per-peer load, keeping at
     // least four rows per turn to amortize progress polling.
@@ -1252,7 +1249,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // AIV0, AIV1 can also reuse the pull area for in-flight BF16 returns.
     constexpr bool kSingleLookup = not kLowLatency and not kSplitEpilogue and kSiTUGLU and
         kConfig.regular_w4_ep8() and kConfig.num_max_tokens_per_rank >= 4096 and not kRMSNorm;
-    constexpr uint32_t kPushDepth = kWeightPull ? 16u : (kWidePrefill ? 7u : kNumPushStagesWithEarlyReduce);
+    // Native pull frees the dispatch buffers, but AIV1 still reduces between sends.
+    constexpr uint32_t kPushDepth = (kNativePull ? 8u : kWeightPull ? 16u : kNumPushStagesWithEarlyReduce);
     static_assert(ub_push_token.offset(kPushDepth) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
     constexpr uint32_t kReduceEnd = UBSizeBytes - (kSingleLookup ? 2 * kActSize * sizeof(float) : 0);
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(
@@ -1346,7 +1344,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
+            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows, kNativePull>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
 
         // Start pulling inputs as soon as metadata is complete when overlapping shared Linear1.
@@ -1643,7 +1641,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
-                (push.pool_block_idx % kReturnBatch<kWidePrefill> == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
+                (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
         }
     };
@@ -1653,7 +1651,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     const auto advance_combine_completion = [&]() __aicore__ {
         if (published_prefix == ~uint64_t{0})
             return;
-        const uint32_t pool_block_end = min(static_cast<uint32_t>(published_prefix) + kReturnBatch<kWidePrefill>, num_routed_m_blocks);
+        const uint32_t pool_block_end = min(static_cast<uint32_t>(published_prefix) + kNumCompletionMBlocks, num_routed_m_blocks);
         if (push.pool_block_idx < pool_block_end)
             return;
         if (pool_block_end != 0 and not comm::is_block_ready<kWorkspace, kProgressShards>(
@@ -1698,7 +1696,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                 try_one_row();
         }
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
-        if (not kWeightPull and not kSplitEpilogue and not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
+        if ((not kWeightPull or kNativePull) and not kSplitEpilogue and not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
@@ -1733,7 +1731,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kNativePull = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
@@ -1768,16 +1766,14 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     const uint32_t rank_idx = sym_buffer.rank_idx;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
-    // On DeepSeek EP8 these two exclusions select more than two expected
-    // M blocks per expert. Other ranks may use a different local schedule.
-    constexpr bool kWidePrefill = kConfig.deepseek_w4a4_ep8() and not kLowLatency and
-        not kDirectRoutedFP4 and not kOverlapSharedDispatch and not kRMSNorm and not kSiTUGLU and
-        std::is_same_v<rmsnorm_type, bfloat16_t>;
+    static_assert(not kNativePull or (kConfig.deepseek_w4a4_ep8() and not kLowLatency and
+                  not kDirectRoutedFP4 and not kOverlapSharedDispatch and not kRMSNorm and
+                  not kShortRoutedK and not kSiTUGLU and std::is_same_v<rmsnorm_type, bfloat16_t>));
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
         aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows,
-                          kPeerReturn, kWidePrefill>(buffer, num_tokens, rank_idx, weights, core_idx);
+                          kPeerReturn, kNativePull>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1818,10 +1814,10 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
         if constexpr (kSplitThroughputEpilogue<kWorkspace, kLowLatency> or
                       kAssistDecodeEpilogue<kWorkspace, kLowLatency, kBalanceDecodeRows>)
-            aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kWidePrefill, true>(
+            aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kNativePull, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
-            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(
+            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows, kNativePull>(
                 buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps, sym_buffer);
         if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
@@ -1833,7 +1829,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kWidePrefill>(
+        aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kNativePull>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.

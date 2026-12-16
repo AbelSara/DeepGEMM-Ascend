@@ -60,7 +60,8 @@ struct ExpertCursor {
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false>
+template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false,
+          bool kNativePull = false>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -119,6 +120,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                     if (num_shared_tokens > 64 and num_shared_tokens <= 128)
                         lookahead = 4 * num_local_n_blocks[0];
                 }
+                // Keep four M blocks of Linear1 work ahead while AIV0 also pulls inputs.
+                if constexpr (kNativePull)
+                    lookahead = 4 * num_local_n_blocks[0];
                 is_linear1 = l1_base < required_linear1_task_end + lookahead;
                 if constexpr (kBalanceDecodeRows and (kM2DecodeEP8 or kConfig.regular_w4_ep8())) {
                     // With one token, issue the last Linear1 wave before switching back to Linear2.
