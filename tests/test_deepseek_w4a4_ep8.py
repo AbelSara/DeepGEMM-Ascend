@@ -65,6 +65,30 @@ def check_schedules(buf, rank):
                                 low_latency=ll)
         assert torch.isfinite(actual).all() and torch.equal(expected, actual), (rank, size)
 
+    # Compare wide prefill with the same rows scheduled in small batches.
+    # Chunk all ranks the same number of times, including across the cutover.
+    for size in (4097, (4096, 4097, 6144, 8192, 8193, 12288, 16384, 32768), 32768):
+        m = size[rank] if isinstance(size, tuple) else size
+        x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
+        logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
+        prob = logits.softmax(-1)
+        if isinstance(size, tuple):
+            ids[::8] = torch.arange(6, device='npu')
+            ids[::16, ::2] = -1
+
+        def prefill(rows):
+            buf.prepare_w4_inputs(x[rows], ids[rows], prob[rows])
+            out = torch.full_like(x[rows], float('nan'))
+            dg.fp8_fp4_mega_moe(out, *routed, buf, *local, activation='swiglu', activation_clamp=7.,
+                                low_latency=False)
+            return out
+
+        actual = prefill(slice(None))
+        assert torch.isfinite(actual).all()
+        for i in range(8):
+            rows = slice(m * i // 8, m * (i + 1) // 8)
+            assert torch.equal(actual[rows], prefill(rows)), (rank, size, i)
+
 
 if __name__ == '__main__':
     rank = int(os.environ['LOCAL_RANK'])
