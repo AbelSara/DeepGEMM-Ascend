@@ -1353,11 +1353,12 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
 
     Pull pull{.m_idx_in_block = core_idx};
     const bool track_rows = kBalanceDecodeRows and num_tokens <= 3;
+    uint32_t return_step = 0;
     const auto first_comm_row = [&](uint32_t block) __aicore__ {
         // Rotate BF16 return ownership across partial expert blocks. Seven
         // visits every lane before repeating. Dispatch keeps its own mapping.
         if constexpr (kNativePull)
-            return (core_idx + 7 * block) % kNumAICores;
+            return (core_idx + return_step * block) % kNumAICores;
         return Pull::first_row(core_idx, block);
     };
     const auto advance_dispatch_pull = [&]() __aicore__ {
@@ -1389,6 +1390,12 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             metadata_ready = true;
+            if constexpr (kNativePull) {
+                // Keep fixed lanes under heavy skew. Estimate a uniform load
+                // from local input rows and decide once per receiving rank.
+                const uint32_t uniform_blocks = ceil_div(num_tokens * kConfig.num_topk, BLOCK_M);
+                return_step = num_routed_m_blocks <= 2 * uniform_blocks ? 7 : 0;
+            }
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
             return;
