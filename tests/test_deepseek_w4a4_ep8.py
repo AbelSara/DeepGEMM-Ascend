@@ -67,12 +67,19 @@ def check_schedules(buf, rank):
 
     # Compare wide prefill with the same rows scheduled in small batches.
     # Chunk all ranks the same number of times, including across the cutover.
-    for size in (4097, (4096, 4097, 6143, 6144, 8192, 12288, 16384, 32768), 32768):
+    for size in (4097, 6144, (4096, 4097, 6143, 6144, 8192, 12288, 16384, 32768),
+                 (6143, 6144, 6145, 8193, 16385, 20480, 24576, 32767), 32768):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
         prob = logits.softmax(-1)
-        if isinstance(size, tuple):
+        if size == 6144:
+            # Rank 0 wraps the input ring, rank 1 receives one block, and
+            # rank 2 receives exactly 48 blocks. The other ranks receive none.
+            ids[:] = torch.arange(6, device='npu')
+            ids[0, 0] = 48
+            ids[1:257] = torch.arange(96, 102, device='npu')
+        elif isinstance(size, tuple):
             ids[::8] = torch.arange(6, device='npu')
             ids[::16, ::2] = -1
 

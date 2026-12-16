@@ -717,6 +717,15 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                 ub_pull_token, ub_pull_sf, ub_offsets, ub_progress_delta);
     };
 
+    if constexpr (kNativePull) {
+        // While AIC runs the shared expert, fill the input ring before
+        // routing weights through L1B. Stop before the first slot reuse,
+        // which requires Linear1 to have consumed the corresponding weights.
+        const uint32_t initial = min(kConfig.get_num_ring_blocks(), num_routed_m_blocks);
+        while (pull.pool_block_idx < initial)
+            pull_inputs();
+    }
+
     static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
 
     if constexpr (not kLowLatency and kRMSNorm)
