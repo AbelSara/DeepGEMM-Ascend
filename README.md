@@ -69,6 +69,35 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### Experimental V41F QKV LoRA for SWA
+
+`deep_gemm.experimental.v41f_qkv_lora_swa_bf16` takes the same argument names as
+`v41f_qkv_lora`. It writes Q and a paged SWA cache in place. BF16 refers to the
+cache scales. Each slot contains 512 E4M3 bytes followed by 16 BF16 scales, one per 32 values.
+
+- Use contiguous E4M3 inputs and weights. Pack adjacent UE8M0 scales as int16.
+  The input scales are contiguous `[M, 80]`. Weight scales have stride `(1, rows)`.
+- Pass half the original Q normalization weight, prepared once before inference.
+  The Q transform multiplies the normalization factor by two. KV weights are unchanged.
+- Use contiguous int64 positions and slots, and an FP32 `[num_positions, 64]`
+  cosine/sine table. Out-of-range positions or slots skip the cache write.
+- Supply a uint8 cache of shape `[pages, page_size, 1, 544]`. Page padding is allowed.
+  All tensor addresses and the page stride must be aligned to 32 bytes.
+- Allocate a contiguous BF16 output of length `M * N`, where `N` is the Q-B weight row count.
+  Q and optional Index Q occupy separate contiguous regions.
+
+```python
+deep_gemm.experimental.v41f_qkv_lora_swa_bf16(
+    x, qkv_weight, q_b_weight, half_q_norm_weight, kv_norm_weight,
+    positions, cos_sin, slots, output, cache, eps,
+)
+q = output[:M * 32768].view(M, 64, 512)
+index_q = output[M * 32768:].view(M, 32, 128) if N == 36864 else None
+```
+
+Run `python tests/experimental/test_v41_flash.py qkv_swa --skip-prof` for reference
+and graph replay checks on Ascend.
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:

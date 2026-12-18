@@ -9,6 +9,7 @@ import torch_npu  # noqa: F401
 import deep_gemm
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.par_compile import par_compile
+from v41_swa_reference import encode_kv, quantize_qa, split_q
 
 
 QKV_SHAPES = (
@@ -113,11 +114,11 @@ def init_qkv_case(case: dict, seed: int = 2026, weight_cache: dict | None = None
     angles = torch.randn((512, 32), generator=gen)
     case['cos_sin'].copy_(torch.cat((angles.cos(), angles.sin()), dim=1))
 
-    m = case['q'].size(0)
+    m = case['x'][0].size(0)
     case['positions'].copy_(torch.arange(m, dtype=torch.int32) % 512)
     slots = torch.randperm(m, generator=gen).to(torch.int32)
     slots[::17] = -1
-    slots[1::19] = case['cache'].numel() // 528
+    slots[1::19] = case['cache'].numel() // case['cache'].size(-1)
     case['slots'].copy_(slots)
 
     # Invalid slots must not require a valid position or write any cache entry.
@@ -144,18 +145,33 @@ def init_o_proj_case(case: dict, seed: int = 2026, weight_cache: dict | None = N
         fill_fp8_pair(case[key], seed + idx, weight_cache if key != 'x' else None)
 
 
-def qkv_reference(case: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    m, n = case['q'].shape
+def make_swa_case(m: int, n: int, device: str = 'npu') -> dict:
+    case = make_qkv_case(m, n, device)
+    case['q'] = case['q'].flatten()
+    case['x'] = (case['x'][0], case['x'][1].contiguous())
+    for key in ('slots', 'positions'):
+        case[key] = case[key].long()
+    pages = case['cache'].size(0)
+    case['cache'] = torch.empty((pages, 128, 1, 544), dtype=torch.uint8, device=device)
+    return case
+
+
+def qkv_reference(case: dict, swa: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, n = case['x'][0].size(0), case['q_b_weight'][0].size(0)
     device = case['q'].device
     qkv = torch.empty((m, 1792), dtype=torch.bfloat16, device=device)
-    deep_gemm.fp8_gemm_nt(case['x'], case['qkv_weight'], qkv, recipe=(1, 1, 32))
+    x, x_sf = case['x']
+    if swa:
+        x_sf = x_sf.mT.contiguous().mT
+    deep_gemm.fp8_gemm_nt((x, x_sf), case['qkv_weight'], qkv, recipe=(1, 1, 32))
     qkv = qkv.cpu()
 
     def rms_norm(values: torch.Tensor, weight: torch.Tensor, out_scale: float = 1.0) -> torch.Tensor:
         rstd = torch.rsqrt(values.double().square().mean(-1, keepdim=True) + case['eps']).float()
         return (values.float() * rstd * (weight.cpu().float() * out_scale)).bfloat16()
 
-    qa, qa_sf = quantize_mx_fp8(rms_norm(qkv[:, :1280], case['q_norm_weight'], out_scale=2.0))
+    quantize = quantize_qa if swa else quantize_mx_fp8
+    qa, qa_sf = quantize(rms_norm(qkv[:, :1280], case['q_norm_weight'], out_scale=2.0))
     sf = torch.empty((20, m), dtype=torch.int16, device=device).mT
     sf.copy_(qa_sf)
     q = torch.empty((m, n), dtype=torch.bfloat16, device=device)
@@ -166,7 +182,11 @@ def qkv_reference(case: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     slots = case['slots'].cpu()
     positions = case['positions'].cpu()
     cos_sin = case['cos_sin'].cpu()
-    valid = (slots >= 0) & (slots < cache.numel() // 528)
+    valid = (slots >= 0) & (slots < cache.numel() // cache.size(-1))
+    if swa:
+        valid &= (positions >= 0) & (positions < cos_sin.size(0))
+        cache.view(-1, 544)[slots[valid]] = encode_kv(kv[valid], cos_sin[positions[valid]])
+        return split_q(q.cpu()), cache, valid
 
     rows = kv[valid].float()
     angles = cos_sin[positions[valid].long()]
@@ -177,6 +197,24 @@ def qkv_reference(case: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     data, kv_sf = quantize_mx_fp8(rows.bfloat16())
     cache.view(-1, 528)[slots[valid].long()] = torch.cat((data.view(torch.uint8), kv_sf.view(torch.uint8)), dim=-1)
     return q.cpu(), cache, valid
+
+
+def check_swa_reference(case: dict) -> None:
+    q, cache, valid = qkv_reference(case, swa=True)
+    boundary = valid.numel() * 32768
+    actual_q = case['q'].cpu()
+    assert_close(actual_q[:boundary], q[:boundary])
+    if q.numel() > boundary:
+        assert_close(actual_q[boundary:], q[boundary:])
+
+    actual = case['cache'].cpu().reshape(-1, 544)
+    expected = cache.view(-1, 544)
+    written = torch.zeros(expected.size(0), dtype=torch.bool)
+    written[case['slots'].cpu()[valid]] = True
+    assert_bitwise_equal(actual[~written], expected[~written])
+    assert_bitwise_equal(actual[written, 512:], expected[written, 512:])
+    assert_close(actual[written, :512].contiguous().view(torch.float8_e4m3fn),
+                 expected[written, :512].contiguous().view(torch.float8_e4m3fn))
 
 
 def check_qkv_reference(case: dict) -> None:
@@ -247,7 +285,7 @@ def check_replay(
             assert_bitwise_equal(case[key], expected[key])
 
     check_fn(case)
-    m = case[output_keys[0]].size(0)
+    m = case['x'][0].size(0)
     print(f' > {label}: M={m} reference, positional/keyword API and {rounds} updated graph replays passed', flush=True)
 
 
@@ -401,9 +439,40 @@ def test_v41f_wv_o_proj(
     print(flush=True)
 
 
+def test_v41f_qkv_swa(
+    shapes: tuple[tuple[int, int], ...] = QKV_SHAPES,
+    rounds: int = 20,
+    skip_prof: bool = False,
+) -> None:
+    api = deep_gemm.experimental.v41f_qkv_lora_swa_bf16
+    torch.npu.current_stream()
+    par_compile([partial(api, **make_swa_case(m, n, 'meta')) for m, n in shapes])
+    weights = {}
+    for m, n in shapes:
+        case = make_swa_case(m, n)
+        init_qkv_case(case, weight_cache=weights)
+        case['q_norm_weight'].mul_(0.5)
+        # Always exercise a valid slot, plus invalid positions with otherwise valid slots.
+        case['slots'][0] = m
+        case['positions'][0] = 0
+        if m > 3:
+            case['positions'][2] = -1
+            case['positions'][3] = 1 << 32
+            case['slots'][1] = 1 << 32
+            case['positions'][1] = 0
+        backing = case['cache'].new_full((case['cache'].size(0), 129, 1, 544), 0x35)
+        case['cache'] = backing[:, :128]
+        check_replay(case, api, check_swa_reference, ('q', 'cache'), 'qkv_swa', rounds)
+        assert (backing[:, 128].cpu() == 0x35).all()
+        if not skip_prof:
+            prof = bench_msprof(partial(api, **case), kernel_names='v41f_qkv_lora_kernel_swa_bf16',
+                                flush_l2=True, backend='persistent')
+            print(f' > qkv_swa: M={m}, N={n}: {prof.dur_us:.3f} us', flush=True)
+
+
 def main() -> None:
     parser = ArgumentParser()
-    parser.add_argument('select', nargs='?', default='all', choices=('all', 'qkv', 'o_proj'))
+    parser.add_argument('select', nargs='?', default='all', choices=('all', 'qkv', 'qkv_swa', 'o_proj'))
     parser.add_argument('--m', type=int, nargs='+')
     parser.add_argument('--rounds', type=int, default=20)
     parser.add_argument('--skip-prof', '--no-prof', dest='skip_prof', action='store_true',
@@ -414,10 +483,13 @@ def main() -> None:
     torch.set_num_threads(4)
     torch.npu.set_device(0)
 
-    if args.select != 'o_proj':
+    if args.select in ('all', 'qkv', 'qkv_swa'):
         qkv_shapes = tuple((m, n) for m in args.m for n in (32768, 36864)) if args.m else QKV_SHAPES
-        test_v41f_qkv_lora(qkv_shapes, rounds=args.rounds, skip_prof=args.skip_prof)
-    if args.select != 'qkv':
+        if args.select in ('all', 'qkv'):
+            test_v41f_qkv_lora(qkv_shapes, rounds=args.rounds, skip_prof=args.skip_prof)
+        if args.select in ('all', 'qkv_swa'):
+            test_v41f_qkv_swa(qkv_shapes, args.rounds, args.skip_prof)
+    if args.select in ('all', 'o_proj'):
         o_proj_shapes = tuple(args.m) if args.m else O_PROJ_SHAPES
         test_v41f_wv_o_proj(o_proj_shapes, rounds=args.rounds, skip_prof=args.skip_prof)
     print('V41F checks passed', flush=True)

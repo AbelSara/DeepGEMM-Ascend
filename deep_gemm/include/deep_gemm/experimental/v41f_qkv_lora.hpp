@@ -511,14 +511,16 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
     constexpr uint32_t kNumNWaves = ceil_div(SHAPE_N, kNumAICores * BLOCK_N);
     constexpr uint32_t kTailHalfN = SHAPE_N % (kNumAICores * BLOCK_N) / (2 * kNumAICores);
     constexpr bool kHasTailWave = kTailHalfN != 0;
-    static_assert(not kHasTailWave or kSingleMBlock);
+
     constexpr auto ub_raw = Layout::kRaw, ub_nz = Layout::kNZ;
     constexpr l1_ptr<uint8_t> l1(BLOCK_N, BLOCK_K, BLOCK_M * kQLoraDim);
     const uint32_t core_idx = block_idx, subblock_idx = asc_get_sub_block_id();
     const uint32_t num_blocks = (kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * kNumNWaves * kNumKBlocks;
 
     const auto get_half_n = [&](uint32_t step_idx) __aicore__ {
-        return kHasTailWave and step_idx >= (kNumNWaves - 1) * kNumKBlocks ? kTailHalfN : kHalfN;
+        // Each M block has its own partial Index Q wave for the split layout.
+        const uint32_t wave = step_idx / kNumKBlocks % kNumNWaves;
+        return kHasTailWave and wave == kNumNWaves - 1 ? kTailHalfN : kHalfN;
     };
     const auto load = [&](uint32_t step_idx) __aicore__ {
         const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
@@ -565,7 +567,7 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
 }
 
 // Project X into the Q and KV latent representations
-template <uint32_t kTileM, bool kSingleMBlock>
+template <uint32_t kTileM, bool kSingleMBlock, Major kScaleMajor = Major::MN>
 __aicore__ __forceinline__ void qkv_projection(
     __gm__ float8_e4m3_t* x, __gm__ float8_e4m3_t* wa,
     __gm__ int16_t* x_sf, __gm__ int16_t* wa_sf,
@@ -584,7 +586,7 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    const gm_ptr<int16_t, Major::MN> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kShapeSFK);
+    const gm_ptr<int16_t, kScaleMajor> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kShapeSFK);
     const gm_ptr<int16_t, Major::MN> gm_sfb(SHAPE_N, reinterpret_cast<uintptr_t>(wa_sf), uint64_t(SHAPE_N) * kShapeSFK);
 
     // Partition L1 and L0 buffers for data, scales and accumulators
