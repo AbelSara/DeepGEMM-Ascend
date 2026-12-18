@@ -8,11 +8,11 @@ namespace deep_gemm::experimental {
 struct QKVLoRAArgs {
     DG_GM_PTR(float8_e4m3_t) x; DG_GM_PTR(int16_t) x_sf; DG_GM_PTR(float8_e4m3_t) wa; DG_GM_PTR(int16_t) wa_sf;
     DG_GM_PTR(bfloat16_t) qkv; DG_GM_PTR(float8_e4m3_t) wb;
-    uint32_t shape_m, x_sf_stride; float eps_hi, eps_lo;
+    uint32_t shape_m; float eps;
     DG_GM_PTR(float8_e4m3_t) qa; DG_GM_PTR(int16_t) qa_sf; DG_GM_PTR(int16_t) wb_sf;
     DG_GM_PTR(bfloat16_t) q; DG_GM_PTR(bfloat16_t) qw; DG_GM_PTR(bfloat16_t) kw;
-    DG_GM_PTR(float) cos_sin; DG_GM_PTR(int32_t) positions; DG_GM_PTR(int32_t) slots; DG_GM_PTR(uint8_t) cache;
-    uint32_t num_slots, cache_block_size, cache_page_stride_bytes;
+    DG_GM_PTR(float) cos_sin; DG_GM_PTR(int64_t) positions; DG_GM_PTR(int64_t) slots; DG_GM_PTR(uint8_t) cache;
+    uint32_t num_positions, num_slots, cache_block_size, cache_page_stride_bytes;
 };
 
 } // namespace deep_gemm::experimental
@@ -25,7 +25,7 @@ struct QKVLoRAArgs {
 namespace deep_gemm::experimental {
 
 inline constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
-inline constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_SF_DIVISOR * sizeof(uint16_t);
+inline constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / (MX_SF_DIVISOR / 2) * sizeof(uint16_t);
 
 inline constexpr uint32_t kWeightFreeEventBase = 0, kWeightReadyEventBase = 4;
 inline constexpr uint32_t kWeightDrainEvent = 8, kQFirstReadyEvent = 13, kQReadyEvent = 14, kQKVReadyEvent = 15;
@@ -49,8 +49,9 @@ struct TransformLayout {
     static constexpr ub_ptr<float8_e4m3_t> kOutput{kIsQ ? kNumRows + 1 : kNumRows, kOutputStride, kRMSScale.offset(1)};
     static constexpr ub_ptr<uint16_t> kSF{kLatentDim / MX_SF_DIVISOR, kNumRows, kOutput.offset(1)};
     static constexpr ub_ptr<float> kCosSin{kNumRows, kRopeDim, kOutput.offset(1)};
-    static constexpr ub_ptr<int32_t> kMetadata{2, kNumRows, kCosSin.offset(1)};
-    static constexpr uint32_t kEnd = kIsQ ? kSF.offset(1) : kMetadata.offset(1);
+    static constexpr ub_ptr<int64_t> kPositions{1, kNumRows, kCosSin.offset(1)};
+    static constexpr ub_ptr<int64_t> kSlots{1, kNumRows, kPositions.offset(1)};
+    static constexpr uint32_t kEnd = kIsQ ? kSF.offset(1) : kSlots.offset(1);
 };
 
 // Apply RoPE to the last 64 KV channels [448..511] within the 128-element tail vector [384..511]
@@ -79,10 +80,14 @@ __simd_callee__ inline void rope(__ubuf__ bfloat16_t* input, __ubuf__ float* cos
     asc_add_scalar(index, index, uint32_t(kNumRopePairs), mask);
     asc_gather(sine, angles, index);
     asc_mul_scalar(negative_sine, sine, -1.0f, mask);
+    // Match the split RoPE's separate FP32 products and add before BF16 rounding.
+    vector_float product;
     asc_mul(rotated_even, odd, negative_sine, mask);
-    asc_mula(rotated_even, even, cosine, mask);
+    asc_mul(product, even, cosine, mask);
+    asc_add(rotated_even, product, rotated_even, mask);
     asc_mul(rotated_odd, odd, cosine, mask);
-    asc_mula(rotated_odd, even, sine, mask);
+    asc_mul(product, even, sine, mask);
+    asc_add(rotated_odd, rotated_odd, product, mask);
 
     // Keep unrotated prefix pairs i < 32 (channels [384..447]) and pack back to BF16
     const auto prefix_mask = asc_create_mask_b32(PAT_VL32);
@@ -171,21 +176,36 @@ __simd_callee__ inline void norm_quant_row(
         asc_select(quant_abs_max, pair_abs_max_broadcast, quant_abs_max, h_pair_mask_b16);
     }
 
-    // Derive UE8M0 exponent E_g = ceil(log2(max_g / 448)) + 127 and inverse scale 2^(127 - E_g)
+    // SWA rounds up at 448. Q-A uses DynamicMxQuant scale_alg=0 (exponent only).
     vector_uint16_t scale_exponent = quant_abs_max;
     vector_bfloat16_t inverse_scale_table;
+    if constexpr (BLOCK_H != kKVLatentDim) {
+        vector_uint16_t exponent_mask;
+        asc_duplicate_scalar(exponent_mask, uint16_t(0x7f80), mask_b16);
+        asc_and(scale_exponent, quant_abs_max, exponent_mask, mask_b16);
+    }
     math::get_ue8m0_sf_exp<float8_e4m3_t>(scale_exponent);
     math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
 
-    // Pack adjacent group exponents into uint16: packed_sf[p] = E_{2p} | (E_{2p+1} << 8)
-    vector_uint8_t packed_sf;
-    asc_pack_to_low(packed_sf, scale_exponent);
     vector_int16_t sf_idx;
     asc_arange(sf_idx, int16_t(0));
-    asc_add_scalar(sf_idx, sf_idx, int16_t(sf_offset), mask_b16);
-    uint32_t num_sf_pairs = BLOCK_H / MX_SF_DIVISOR;
-    const auto sf_pair_mask_b16 = asc_update_mask_b16(num_sf_pairs);
-    asc_scatter(output_sf, reinterpret_cast<vector_uint16_t&>(packed_sf), reinterpret_cast<vector_uint16_t&>(sf_idx), sf_pair_mask_b16);
+    if constexpr (BLOCK_H == kKVLatentDim) {
+        // The vLLM SWA row stores one BF16 scale per MX32 group.
+        vector_uint16_t bits;
+        asc_shiftleft_scalar(bits, scale_exponent, uint16_t(7), mask_b16);
+        // get_ue8m0_sf_exp clamps FP8 exponents to at least 105.
+        uint32_t num_scales = BLOCK_H / kQuantBlockH;
+        asc_scatter(output_sf, bits, reinterpret_cast<vector_uint16_t&>(sf_idx),
+                    asc_update_mask_b16(num_scales));
+    } else {
+        // Q matmul consumes two adjacent UE8M0 exponent bytes per uint16.
+        vector_uint8_t packed_sf;
+        asc_pack_to_low(packed_sf, scale_exponent);
+        asc_add_scalar(sf_idx, sf_idx, int16_t(sf_offset), mask_b16);
+        uint32_t num_sf_pairs = BLOCK_H / MX_SF_DIVISOR;
+        asc_scatter(output_sf, reinterpret_cast<vector_uint16_t&>(packed_sf),
+                    reinterpret_cast<vector_uint16_t&>(sf_idx), asc_update_mask_b16(num_sf_pairs));
+    }
 
     // Map lane l to its MX32 group: g = h_idx / 32 + l / 16
     vector_uint16_t inverse_scale_base_idx;
@@ -207,6 +227,15 @@ __simd_callee__ inline void norm_quant_row(
         asc_bfloat162float_v2(y[2], scaled_even, mask_b16);
         asc_bfloat162float_v2(y[3], scaled_odd, mask_b16);
 
+        // Exponent-only scaling can yield magnitudes up to 510. Explicitly
+        // saturate before conversion so out-of-range E4M3 cannot become NaN.
+        if constexpr (BLOCK_H != kKVLatentDim) {
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                asc_max_scalar(y[j], y[j], -448.0f, mask_b32);
+                asc_min_scalar(y[j], y[j], 448.0f, mask_b32);
+            }
+        }
         vector_fp8_e4m3fn_t fp8[4];
         auto& fp8_u8 = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
         vector_uint8_t packed;
@@ -224,97 +253,67 @@ __simd_callee__ inline void norm_quant_row(
     }
 }
 
-template <uint32_t kHidden>
-inline constexpr float kReciprocalHi = float(1.0 / kHidden);
-template <uint32_t kHidden>
-inline constexpr float kReciprocalLo = float(1.0 / kHidden - double(kReciprocalHi<kHidden>));
-
-// Reduce one BF16 row to its FP32 square sum
+// Match the A5 RMSNorm reduction order. Fold the tail onto the first power
+// of two, then reduce contiguous 64-element vectors and finally their sums.
 template <uint32_t kHidden>
 __simd_callee__ inline vector_float square_sum(__ubuf__ bfloat16_t* input) {
-    constexpr uint32_t kVectorLenB16 = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    static_assert(kHidden == 512 || kHidden == 1280);
+    constexpr uint32_t fold = kHidden == 512 ? 256 : 1024;
     const auto mask = asc_create_mask_b32(PAT_ALL);
-    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
-
-    // Accumulate four FP32 partial square sums across the row
-    vector_float sum0, sum1, sum2, sum3;
-    asc_duplicate_scalar(sum0, 0.0f, mask);
-    asc_duplicate_scalar(sum1, 0.0f, mask);
-    asc_duplicate_scalar(sum2, 0.0f, mask);
-    asc_duplicate_scalar(sum3, 0.0f, mask);
-    for (uint32_t col_idx = 0; col_idx < kHidden; col_idx += 2 * kVectorLenB16) {
-        vector_bfloat16_t input0, input1;
-        vector_float value0, value1, value2, value3;
-        asc_loadalign(input0, input + col_idx);
-        asc_loadalign(input1, input + col_idx + kVectorLenB16);
-        asc_bfloat162float(value0, input0, mask_b16);
-        asc_bfloat162float_v2(value1, input0, mask_b16);
-        asc_bfloat162float(value2, input1, mask_b16);
-        asc_bfloat162float_v2(value3, input1, mask_b16);
-        asc_mula(sum0, value0, value0, mask);
-        asc_mula(sum1, value1, value1, mask);
-        asc_mula(sum2, value2, value2, mask);
-        asc_mula(sum3, value3, value3, mask);
+    const auto bf16_mask = asc_create_mask_b16(PAT_ALL);
+    vector_float partials;
+    asc_duplicate_scalar(partials, 0.f, mask);
+    for (uint16_t group = fold / 64; group > 0; --group) {
+        const uint32_t offset = (group - 1) * 64;
+        vector_bfloat16_t raw;
+        vector_float x, squares, subtotal;
+        asc_loadalign_unpack(raw, input + offset);
+        asc_bfloat162float(x, raw, bf16_mask);
+        asc_mul(squares, x, x, mask);
+        if (offset < kHidden - fold) {
+            asc_loadalign_unpack(raw, input + offset + fold);
+            asc_bfloat162float(x, raw, bf16_mask);
+            asc_mula(squares, x, x, mask);
+        }
+        asc_reduce_sum(subtotal, squares, mask);
+        asc_duplicate(subtotal, subtotal, mask);
+        uint32_t count = group;
+        asc_select(partials, subtotal, partials, asc_update_mask_b32(count));
     }
-
-    // Reduce the four accumulators to a single scalar sum
-    asc_add(sum0, sum0, sum1, mask);
-    asc_add(sum0, sum0, sum2, mask);
-    asc_add(sum0, sum0, sum3, mask);
     vector_float sum;
-    asc_reduce_sum(sum, sum0, mask);
+    asc_reduce_sum(sum, partials, mask);
     return sum;
 }
 
-// Compute rstd = 1 / sqrt(sum / kHidden + eps) in double-FP32 (value + error) precision
+// Round the mean and epsilon addition separately, before refining rsqrt.
 template <uint32_t kHidden>
-__simd_callee__ inline vector_float rstd_from_sum(vector_float sum, float eps_hi, float eps_lo) {
+__simd_callee__ inline vector_float rstd_from_sum(vector_float sum, float eps) {
     const auto mask = asc_create_mask_b32(PAT_ALL);
-
-    // TwoSum on product = rn(sum * R_hi) and eps_hi: value + error = product + eps_hi
-    vector_float product, value, virtual_eps, error, temporary, reciprocal;
-    asc_mul_scalar(product, sum, kReciprocalHi<kHidden>, mask);
-    asc_add_scalar(value, product, eps_hi, mask);
-    asc_sub(virtual_eps, value, product, mask);
-    asc_sub(temporary, value, virtual_eps, mask);
-    asc_sub(error, product, temporary, mask);
-    asc_mul_scalar(temporary, virtual_eps, -1.0f, mask);
-    asc_add_scalar(temporary, temporary, eps_hi, mask);
-    asc_add(error, error, temporary, mask);
-
-    // Add low-order terms: error += fma(sum, R_hi, -product) + sum * R_lo + eps_lo
-    asc_mul_scalar(temporary, product, -1.0f, mask);
-    asc_duplicate_scalar(reciprocal, kReciprocalHi<kHidden>, mask);
-    asc_mula(temporary, sum, reciprocal, mask);
-    asc_add(error, temporary, error, mask);
-    asc_duplicate_scalar(reciprocal, kReciprocalLo<kHidden>, mask);
-    asc_mula(error, sum, reciprocal, mask);
-    asc_add_scalar(error, error, eps_lo, mask);
-
-    // Compensated Newton step from y0 = 1 / sqrt(value) with y0^2 = squared + square_error:
-    //   rstd = y0 + 0.5 * y0 * (1 - (value + error) * (squared + square_error))
-    vector_float estimate, one, squared, square_error, residual, negative_value, negative_error;
-    asc_duplicate_scalar(one, 1.0f, mask);
-    asc_sqrt(estimate, value, mask);
-    asc_div(estimate, one, estimate, mask);
-    asc_mul(squared, estimate, estimate, mask);
-    asc_mul_scalar(square_error, squared, -1.0f, mask);
-    asc_mula(square_error, estimate, estimate, mask);
-    residual = one;
-    asc_mul_scalar(negative_value, value, -1.0f, mask);
-    asc_mul_scalar(negative_error, error, -1.0f, mask);
-    asc_mula(residual, negative_value, squared, mask);
-    asc_mula(residual, negative_value, square_error, mask);
-    asc_mula(residual, negative_error, squared, mask);
-    asc_mula(residual, negative_error, square_error, mask);
-    asc_mul_scalar(temporary, estimate, 0.5f, mask);
-    asc_mula(estimate, temporary, residual, mask);
-    return estimate;
+    vector_float var, reciprocal, y, correction, residual, tmp, half_value;
+    asc_mul_scalar(var, sum, 1.f / kHidden, mask);
+    asc_add_scalar(var, var, eps, mask);
+    asc_duplicate_scalar(residual, 1.f, mask);
+    asc_div(reciprocal, residual, var, mask);
+    asc_sqrt(y, reciprocal, mask);
+    asc_mul_scalar(tmp, var, -0.5f, mask);
+    asc_mul(tmp, tmp, y, mask);
+    asc_duplicate_scalar(correction, 1.5f, mask);
+    asc_mula(correction, tmp, y, mask);
+    asc_mul(y, y, correction, mask);
+    asc_mul_scalar(tmp, var, -1.f, mask);
+    asc_mula(residual, tmp, reciprocal, mask);
+    asc_mul_scalar(tmp, y, -1.f, mask);
+    asc_mula(reciprocal, tmp, y, mask);
+    asc_mula(residual, var, reciprocal, mask);
+    asc_mul(residual, residual, y, mask);
+    asc_duplicate_scalar(half_value, 0.5f, mask);
+    asc_mula(y, residual, half_value, mask);
+    return y;
 }
 
 // Normalize and quantize Q/KV rows, supporting sliced Q K-block handoff
 template <bool kIsQ, uint32_t H_BEGIN = 0, uint32_t BLOCK_H = TransformLayout<kIsQ>::kLatentDim - H_BEGIN>
-__simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_lo) {
+__simd_vf__ inline void vf_transform(uint16_t num_rows, float eps) {
     using Layout = TransformLayout<kIsQ>;
     auto input = reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kInput.addr);
     auto weight = reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kNormWeight.addr);
@@ -336,7 +335,7 @@ __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_
         asc_mem_bar(VST_VLD);
         vector_float sums;
         asc_loadalign(sums, rms_scale);
-        auto scales = rstd_from_sum<Layout::kLatentDim>(sums, eps_hi, eps_lo);
+        auto scales = rstd_from_sum<Layout::kLatentDim>(sums, eps);
         if constexpr (kIsQ)
             asc_mul_scalar(scales, scales, 2.0f, mask);
         vector_int32_t lane;
@@ -518,7 +517,6 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
     const uint32_t num_blocks = (kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * kNumNWaves * kNumKBlocks;
 
     const auto get_half_n = [&](uint32_t step_idx) __aicore__ {
-        // Each M block has its own partial Index Q wave for the split layout.
         const uint32_t wave = step_idx / kNumKBlocks % kNumNWaves;
         return kHasTailWave and wave == kNumNWaves - 1 ? kTailHalfN : kHalfN;
     };
@@ -567,11 +565,11 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
 }
 
 // Project X into the Q and KV latent representations
-template <uint32_t kTileM, bool kSingleMBlock, Major kScaleMajor = Major::MN>
+template <uint32_t kTileM, bool kSingleMBlock>
 __aicore__ __forceinline__ void qkv_projection(
     __gm__ float8_e4m3_t* x, __gm__ float8_e4m3_t* wa,
     __gm__ int16_t* x_sf, __gm__ int16_t* wa_sf,
-    __gm__ bfloat16_t* qkv, uint32_t shape_m, uint32_t x_sf_stride
+    __gm__ bfloat16_t* qkv, uint32_t shape_m
 ) {
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(kHidden, reinterpret_cast<uintptr_t>(x));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kHidden, reinterpret_cast<uintptr_t>(wa));
@@ -586,7 +584,7 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    const gm_ptr<int16_t, kScaleMajor> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kShapeSFK);
+    const gm_ptr<int16_t, Major::K> gm_sfa(kShapeSFK, reinterpret_cast<uintptr_t>(x_sf));
     const gm_ptr<int16_t, Major::MN> gm_sfb(SHAPE_N, reinterpret_cast<uintptr_t>(wa_sf), uint64_t(SHAPE_N) * kShapeSFK);
 
     // Partition L1 and L0 buffers for data, scales and accumulators
@@ -704,19 +702,23 @@ __aicore__ __forceinline__ void q_projection(
     __gm__ int16_t* qa_sf, __gm__ int16_t* wb_sf,
     __gm__ bfloat16_t* q, uint32_t shape_m,
     __gm__ bfloat16_t* qkv, __gm__ bfloat16_t* qw, __gm__ bfloat16_t* kw,
-    __gm__ float* cos_sin, __gm__ int32_t* positions, __gm__ int32_t* slots, __gm__ uint8_t* cache,
-    uint32_t num_slots, uint32_t cache_block_size, uint32_t cache_page_stride_bytes, float eps_hi, float eps_lo
+    __gm__ float* cos_sin, __gm__ int64_t* positions, __gm__ int64_t* slots, __gm__ uint8_t* cache,
+    uint32_t num_positions, uint32_t num_slots, uint32_t cache_block_size, uint32_t cache_page_stride_bytes,
+    float eps
 ) {
     static_assert(kSingleMBlock or BLOCK_M == 256);
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(shape_m, reinterpret_cast<uintptr_t>(qa));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kQLoraDim, reinterpret_cast<uintptr_t>(wb));
-    const gm_ptr<bfloat16_t, Major::K> gm_d(SHAPE_N, reinterpret_cast<uintptr_t>(q));
-    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
+    // Partition the output by projection, not by row. Complete Q waves
+    // precede the optional Index Q wave, so no tile spans both regions.
+    constexpr uint32_t kQWidth = 32768;
+    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : 256;
+    static_assert(kQWidth % (kNumAICores * BLOCK_N) == 0);
     constexpr uint32_t kTailN = SHAPE_N % (kNumAICores * BLOCK_N) / kNumAICores;
     constexpr bool kHasTailWave = kTailN != 0;
     constexpr uint32_t BLOCK_K = 256, SHAPE_K = kQLoraDim, MAD_K = BLOCK_K / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
-    constexpr uint32_t MAD_M = BLOCK_N == 192 ? BLOCK_M / 2 : BLOCK_M;
-    constexpr uint32_t MAD_N = BLOCK_N == 192 ? BLOCK_N : BLOCK_N / 2;
+    constexpr uint32_t MAD_M = BLOCK_M;
+    constexpr uint32_t MAD_N = BLOCK_N / 2;
     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = 2;
     constexpr uint32_t kNumSFAStages = kSingleMBlock ? 1 : kNumL1SFStages;
     constexpr uint32_t kShapeSFK = SHAPE_K / MX_SF_DIVISOR;
@@ -779,6 +781,10 @@ __aicore__ __forceinline__ void q_projection(
                 const uint32_t tile_n = kHasTailWave and n_base + kNumAICores * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
                 const uint32_t n_idx = n_base + core_idx * tile_n;
                 const bool first_n = n_base == 0;
+                const bool index_q = SHAPE_N > kQWidth and n_base >= kQWidth;
+                const uint32_t stride = index_q ? SHAPE_N - kQWidth : kQWidth;
+                const uint32_t col = index_q ? n_idx - kQWidth : n_idx;
+                auto dst = q + (index_q ? uint64_t(shape_m) * kQWidth : 0) + uint64_t(m_idx) * stride + col;
 
                 for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
                     const uint32_t k_idx = k_block_idx * BLOCK_K;
@@ -850,8 +856,8 @@ __aicore__ __forceinline__ void q_projection(
 
                             // Store the final accumulated tile directly from L0C to GM
                             if (k_block_idx == kNumKBlocks - 1)
-                                copy_l0c_to_gm(gm_d.index(m_idx + m_mad_idx, n_idx + n_mad_idx).ptr(),
-                                               l0c_tile, mad_m, mad_n, gm_d.stride_outer, kL2CtrlStoreCd);
+                                copy_l0c_to_gm(dst + m_mad_idx * stride + n_mad_idx,
+                                               l0c_tile, mad_m, mad_n, stride, kL2CtrlStoreCd);
                         }
                     }
 
@@ -877,16 +883,24 @@ __aicore__ __forceinline__ void q_projection(
             constexpr uint32_t kNumRows = Layout::kNumRows, kLatentDim = Layout::kLatentDim, kOutputStride = Layout::kOutputStride;
             static_assert(Layout::kEnd <= UBSizeBytes);
 
-            const auto metadata = Layout::kMetadata.ptr();
+            const auto position_ids = Layout::kPositions.ptr();
+            const auto slot_ids = Layout::kSlots.ptr();
             const auto load_rope = [&](uint32_t row_base, uint32_t num_rows) __aicore__ {
                 if constexpr (not kIsQ) {
-                    asc_copy_gm2ub_align(metadata, positions + row_base, num_rows * sizeof(int32_t));
-                    asc_copy_gm2ub_align(metadata + kNumRows, slots + row_base, num_rows * sizeof(int32_t));
+                    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ int32_t*>(position_ids),
+                                         reinterpret_cast<__gm__ int32_t*>(positions + row_base),
+                                         num_rows * sizeof(int64_t));
+                    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ int32_t*>(slot_ids),
+                                         reinterpret_cast<__gm__ int32_t*>(slots + row_base),
+                                         num_rows * sizeof(int64_t));
                     notify<PIPE_MTE2, PIPE_S>(kMetadataFull);
                     wait<PIPE_MTE2, PIPE_S>(kMetadataFull);
                     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
-                        const int32_t position = uint32_t(metadata[kNumRows + row_idx]) < num_slots ? metadata[row_idx] : 0;
-                        asc_copy_gm2ub_align(Layout::kCosSin.ptr() + row_idx * kRopeDim, cos_sin + uint64_t(position) * kRopeDim, kRopeDim * sizeof(float));
+                        const uint64_t position = position_ids[row_idx];
+                        const bool valid = uint64_t(slot_ids[row_idx]) < num_slots and position < num_positions;
+                        asc_copy_gm2ub_align(Layout::kCosSin.ptr() + row_idx * kRopeDim,
+                                            cos_sin + (valid ? position : 0) * kRopeDim,
+                                            kRopeDim * sizeof(float));
                     }
                 }
             };
@@ -936,19 +950,19 @@ __aicore__ __forceinline__ void q_projection(
                                              reinterpret_cast<__ubuf__ int16_t*>(Layout::kSF.ptr() + kNumRows * sf_begin), 1,
                                              num_rows * slice_sf_k * sizeof(int16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
                     };
-                    vf_transform<true, 0, BLOCK_K>(num_rows, eps_hi, eps_lo);
+                    vf_transform<true, 0, BLOCK_K>(num_rows, eps);
                     store_q_slice(0, BLOCK_K);
                     if (row_base == first_row)
                         set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);
-                    vf_transform<true, BLOCK_K>(num_rows, eps_hi, eps_lo);
+                    vf_transform<true, BLOCK_K>(num_rows, eps);
                     store_q_slice(BLOCK_K, kQLoraDim - BLOCK_K);
                 } else {
-                    vf_transform<false>(num_rows, eps_hi, eps_lo);
+                    vf_transform<false>(num_rows, eps);
                     notify<PIPE_V, PIPE_MTE3>(kTransformDone);
                     wait<PIPE_V, PIPE_MTE3>(kTransformDone);
                     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
-                        const uint32_t slot_idx = metadata[kNumRows + row_idx];
-                        if (slot_idx < num_slots) {
+                        const uint64_t slot_idx = slot_ids[row_idx];
+                        if (slot_idx < num_slots and uint64_t(position_ids[row_idx]) < num_positions) {
                             const uint64_t offset_bytes = uint64_t(slot_idx / cache_block_size) * cache_page_stride_bytes +
                                                           uint64_t(slot_idx % cache_block_size) * kKVCacheSlotBytes;
                             copy_ub_to_gm(cache + offset_bytes, reinterpret_cast<__ubuf__ uint8_t*>(Layout::kOutput.ptr() + row_idx * kOutputStride),
@@ -974,17 +988,17 @@ __aicore__ __forceinline__ void q_projection(
 template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
 __global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
     asc_init();
-    const auto& [x, x_sf, wa, wa_sf, qkv, wb, shape_m, x_sf_stride, eps_hi, eps_lo,
+    const auto& [x, x_sf, wa, wa_sf, qkv, wb, shape_m, eps,
                  qa, qa_sf, wb_sf, q, qw, kw, cos_sin, positions, slots, cache,
-                 num_slots, cache_block_size, cache_page_stride_bytes] = get_replicated_args<QKVLoRAArgs>();
+                 num_positions, num_slots, cache_block_size, cache_page_stride_bytes] = get_replicated_args<QKVLoRAArgs>();
 
     // Run QKV down projection and publish intermediate activations
-    qkv_projection<BLOCK_M, kSingleMBlock>(x, wa, x_sf, wa_sf, qkv, shape_m, x_sf_stride);
+    qkv_projection<BLOCK_M, kSingleMBlock>(x, wa, x_sf, wa_sf, qkv, shape_m);
 
     // Normalize Q/KV, update the cache and run Q up projection
     q_projection<SHAPE_N, BLOCK_M, kSingleMBlock>(
         qa, wb, qa_sf, wb_sf, q, shape_m, qkv, qw, kw, cos_sin, positions, slots, cache,
-        num_slots, cache_block_size, cache_page_stride_bytes, eps_hi, eps_lo);
+        num_positions, num_slots, cache_block_size, cache_page_stride_bytes, eps);
 }
 
 } // namespace deep_gemm::experimental

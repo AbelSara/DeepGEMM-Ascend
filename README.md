@@ -69,11 +69,12 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
-### Experimental V41F QKV LoRA for SWA
+### Experimental V41F QKV LoRA
 
-`deep_gemm.experimental.v41f_qkv_lora_swa_bf16` takes the same argument names as
-`v41f_qkv_lora`. It writes Q and a paged SWA cache in place. BF16 refers to the
-cache scales. Each slot contains 512 E4M3 bytes followed by 16 BF16 scales, one per 32 values.
+`deep_gemm.experimental.v41f_qkv_lora` writes Q and a paged KV cache in place.
+The updated kernel requires contiguous input scales, int64 indices, a flat Q output
+and 544-byte cache slots. Callers using the previous 528-byte layout must reallocate
+the cache. Each slot contains 512 E4M3 bytes followed by 16 BF16 scales, one per 32 values.
 
 - Use contiguous E4M3 inputs and weights. Pack adjacent UE8M0 scales as int16.
   The input scales are contiguous `[M, 80]`. Weight scales have stride `(1, rows)`.
@@ -87,7 +88,7 @@ cache scales. Each slot contains 512 E4M3 bytes followed by 16 BF16 scales, one 
   Q and optional Index Q occupy separate contiguous regions.
 
 ```python
-deep_gemm.experimental.v41f_qkv_lora_swa_bf16(
+deep_gemm.experimental.v41f_qkv_lora(
     x, qkv_weight, q_b_weight, half_q_norm_weight, kv_norm_weight,
     positions, cos_sin, slots, output, cache, eps,
 )
@@ -95,7 +96,7 @@ q = output[:M * 32768].view(M, 64, 512)
 index_q = output[M * 32768:].view(M, 32, 128) if N == 36864 else None
 ```
 
-Run `python tests/experimental/test_v41_flash.py qkv_swa --skip-prof` for reference
+Run `python tests/experimental/test_v41_flash.py qkv --skip-prof` for reference
 and graph replay checks on Ascend.
 
 ### Utilities
